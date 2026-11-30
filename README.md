@@ -47,7 +47,7 @@ in [Troubleshooting](docs/troubleshooting.md#reporting-a-problem).
 
 Download the files from the [latest release](../../releases/latest).
 
-1. Write the Windows 11 ISO to the USB drive (using Rufus or another flashing tool).
+1. Write the Windows 11 ISO to the USB drive (using Rufus or another flashing tool). In Rufus, uncheck all options in the *Customize Windows installation?* window.
 2. Extract `pswloader-v*-Install-Files.zip` to the root of the USB drive.
 3. Copy `PSWloader.elf` into a folder of the Payload Manager on the console.
 4. Plug in the Windows USB installer drive and your target drive, then start **PSWloader.elf**. When the orange light stays on, wake the console.
