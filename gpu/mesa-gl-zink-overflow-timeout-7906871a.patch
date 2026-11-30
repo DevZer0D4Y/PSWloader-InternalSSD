@@ -1,0 +1,37 @@
+From a0d21bc74bca4f165096aa9b2ff8b053b531d785 Mon Sep 17 00:00:00 2001
+From: mr-Native
+Subject: [PATCH] zink: treat a timeout whose deadline overflows the clock as
+ infinite
+
+glClientWaitSync(0x7fffffffffffffff) made the remaining-time math return 0,
+so a frame still running reported GL_TIMEOUT_EXPIRED (Minecraft 26.x:
+'Failed to wait for frame completion').
+
+---
+ src/gallium/drivers/zink/zink_fence.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/gallium/drivers/zink/zink_fence.c b/src/gallium/drivers/zink/zink_fence.c
+index 0d16b648..da1236db 100644
+--- a/src/gallium/drivers/zink/zink_fence.c
++++ b/src/gallium/drivers/zink/zink_fence.c
+@@ -162,6 +162,16 @@ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct
+    if (screen->device_lost)
+       return true;
+ 
++   /* A finite timeout whose deadline overflows the clock (glClientWaitSync with
++    * 0x7fffffffffffffff, as Minecraft 26.x does) makes os_time_get_absolute_timeout()
++    * return OS_TIMEOUT_INFINITE; the remaining-time math below then turns it into 0
++    * and the wait reports GL_TIMEOUT_EXPIRED for a frame that is still running.
++    * Such a timeout is a wait forever.
++    */
++   if (timeout_ns != OS_TIMEOUT_INFINITE &&
++       os_time_get_absolute_timeout(timeout_ns) == (int64_t)OS_TIMEOUT_INFINITE)
++      timeout_ns = OS_TIMEOUT_INFINITE;
++
+    if (pctx && mfence->deferred_ctx == pctx) {
+       if (mfence->fence == ctx->deferred_fence &&
+           zink_batch_state(mfence->fence)->usage.submit_count == mfence->submit_count) {
+-- 
+2.47.3
+

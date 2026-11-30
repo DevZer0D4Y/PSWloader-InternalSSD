@@ -1,0 +1,139 @@
+--- a/driver/kmd/modeset.c	2026-11-25 11:31:02.978055042 +0100
++++ b/driver/kmd/modeset.c	2026-11-30 09:55:39.823044797 +0100
+@@ -662,6 +662,32 @@
+ }
+ #endif
+ 
++#if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
++// 0.7.216.1232: Parameters\Ps5IgnoreBootEdid (REG_DWORD, test only, not a catalog setting - read directly like
++// EnableHotplugModeSet). 1 = start without the firmware's EDID, as after a boot with the display switched off.
++static BOOLEAN ModesetPs5LabIgnoreBootEdid(void)
++{
++    static const WCHAR path[] = L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\bc250kmd\\Parameters";
++    union { KEY_VALUE_PARTIAL_INFORMATION Info; UCHAR Bytes[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)]; } buffer;
++    UNICODE_STRING keyName, valueName;
++    OBJECT_ATTRIBUTES attributes;
++    HANDLE key;
++    ULONG length = 0, value = 0;
++    NTSTATUS status;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
++    RtlInitUnicodeString(&keyName, path);
++    InitializeObjectAttributes(&attributes, &keyName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
++    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_QUERY_VALUE, &attributes))) return FALSE;
++    RtlInitUnicodeString(&valueName, L"Ps5IgnoreBootEdid");
++    status = ZwQueryValueKey(key, &valueName, KeyValuePartialInformation, &buffer.Info, sizeof(buffer), &length);
++    ZwClose(key);
++    if (NT_SUCCESS(status) && buffer.Info.Type == REG_DWORD && buffer.Info.DataLength == sizeof(ULONG))
++        RtlCopyMemory(&value, buffer.Info.Data, sizeof(ULONG));
++    if (value == 1) GuardLog("display modes: lab Ps5IgnoreBootEdid 1 - the firmware's EDID is not taken");
++    return value == 1;
++}
++#endif
++
+ void ModesetStart(_Inout_ BC250_DEVICE* Device)
+ {
+     BC250_MODESET* m = &Device->Modeset;
+@@ -683,6 +709,9 @@
+         ps5EdidStatus = ExGetFirmwareEnvironmentVariable(&name, (LPGUID)&g_Ps5EdidGuid, ps5Edid, &ps5EdidLength,
+                                                          &ps5EdidAttributes);
+         if (!NT_SUCCESS(ps5EdidStatus)) ps5EdidLength = 0;
++        // 0.7.216.1232 test switch (default 0): start as if the console had booted without a display, to test the
++        // first-EDID-by-hotplug path below without switching the monitor off
++        if (ModesetPs5LabIgnoreBootEdid()) { ps5EdidStatus = STATUS_NOT_FOUND; ps5EdidLength = 0; }
+     }
+     {   // PSWloader v1.1: the bridge type for the DP audio N (dpaudio_seq.c g_Bc250DpAudioN): firmware r5.26.5+ publishes
+         // Ps5HdmiBridge (1 byte, ICC hdmi config converter: 2 FLAVA3, 3 VERDE) beside Ps5HdmiEdid. Absent: Linux's default.
+@@ -1239,7 +1268,11 @@
+     unsigned long reason;
+     ULONG length = Length;
+     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+-    if (m->Requested == BC250_DISPLAY_MODES_OFF || !m->DescriptorServed) return STATUS_NOT_SUPPORTED;   // EnableDisplayModes 0
++    // 0.7.216.1232 (monitor switched off at the restart -> firmware resolution kept): no
++    // descriptor at start means the console started without a display (no Ps5HdmiEdid). Before, that refused every later
++    // hotplug EDID, so a display switched on afterwards stayed at the firmware's 1920x1080. Now its EDID becomes the first
++    // descriptor and the pick's mode change + replug run as for a monitor swap. Only EnableDisplayModes 0 refuses.
++    if (m->Requested == BC250_DISPLAY_MODES_OFF) return STATUS_NOT_SUPPORTED;   // EnableDisplayModes 0
+     if (length < BC250_EDID_BLOCK || (length % BC250_EDID_BLOCK) != 0 || length > sizeof(m->Edid)) return STATUS_INVALID_BUFFER_SIZE;
+     RtlZeroMemory(&info, sizeof(info));
+     reason = Bc250EdidParse(Edid, length, &info);
+--- a/driver/kmd/wddm.c	2026-11-27 18:23:38.589503989 +0100
++++ b/driver/kmd/wddm.c	2026-11-30 10:32:09.131094175 +0100
+@@ -5791,6 +5791,34 @@
+     ObDereferenceObject(file);
+     return st;
+ }
++/* 0.7.216.1233 (PS5 Pro support): every PS5 Pro change of PS5 Linux turns on only with the Viola
++ * firmware; a Pro under the Cyan Skillfish fallback loses its SMU mailbox. ps5pwr (1.27.0+, the SMU's only owner) is told
++ * after the start - the RLC runs then, the point where Linux requests the 30 WGPs - and enables the WGPs or blocks the SMU.
++ * ps5pwr may start after this driver: the hotplug waiter thread repeats the report every 5 s until it is taken. PASSIVE. */
++#define PS5PWR_IOCTL_GPU_FW 0x80026440u
++static volatile LONG g_Ps5ViolaReported;
++void Ps5ViolaReport(_In_ BC250_DEVICE* Device)
++{
++    struct { ULONG Size, ViolaFw, GpuId; } in;
++    struct { LONG Result; ULONG Before, After, State; } out;
++    UCHAR pci[2] = { 0 }; ULONG got = 0; NTSTATUS st;
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL || Device == NULL) return;
++    in.Size = sizeof(in); in.ViolaFw = Device->Ps5ViolaFw ? 1u : 0u; in.GpuId = 0;
++    if (Device->Dxgk.DxgkCbReadDeviceSpace && NT_SUCCESS(Device->Dxgk.DxgkCbReadDeviceSpace(Device->Dxgk.DeviceHandle,
++            DXGK_WHICHSPACE_CONFIG, pci, 2, 2, &got)) && got == 2) in.GpuId = (ULONG)pci[0] | ((ULONG)pci[1] << 8);
++    RtlZeroMemory(&out, sizeof(out));
++    st = Ps5PwrCall(PS5PWR_IOCTL_GPU_FW, &in, sizeof(in), &out, sizeof(out));
++    if (NT_SUCCESS(st)) {
++        InterlockedExchange(&g_Ps5ViolaReported, 1);
++        GuardPs5Note(L"ViolaReportState", out.State);
++        GuardLog("ps5 viola: GPU %04lX viola firmware %lu -> ps5pwr state %lu, WGPs %lu -> %lu (rc %ld)",
++                 in.GpuId, in.ViolaFw, out.State, out.Before, out.After, out.Result);
++    } else if (st == STATUS_INVALID_DEVICE_REQUEST) {
++        InterlockedExchange(&g_Ps5ViolaReported, 1);     /* ps5pwr older than 1.27.0: nothing to tell */
++        GuardLog("ps5 viola: ps5pwr has no GPU_FW (older than 1.27.0)");
++    }
++}
++BOOLEAN Ps5ViolaReportPending(void) { return InterlockedCompareExchange(&g_Ps5ViolaReported, 0, 0) == 0; }
+ NTSTATUS Ps5PwrIoctl(ULONG Code, PVOID In, ULONG InLen, PVOID Out, ULONG OutLen)   /* v10.18: for ps5_hpmode.c */
+ {
+     return Ps5PwrCall(Code, In, InLen, Out, OutLen);
+@@ -6129,6 +6157,7 @@
+                 PVOID objects[2] = { &g_Ps5Hp.Stop, &g_Ps5Hp.ModeRequest };
+                 NTSTATUS w;
+                 if ((misses++ % 60u) == 0u) GuardLog("ps5 hotplug: PswHotplug not there yet (ps5pwr 1.13+), retry every 5 s");
++                if (Ps5ViolaReportPending()) Ps5ViolaReport(device);   /* 0.7.216.1233: ps5pwr may have come after the start */
+                 retry.QuadPart = -50000000ll;
+                 w = KeWaitForMultipleObjects(2, objects, WaitAny, Executive, KernelMode, FALSE, &retry, NULL);
+                 if (w == STATUS_WAIT_1) Ps5HpOnRequest(device);
+@@ -6136,6 +6165,7 @@
+                 continue;
+             }
+             GuardLog("ps5 hotplug: waiting on PswHotplug (EnableHotplugModeSet %lu)", g_Ps5Hp.Mode);
++            if (Ps5ViolaReportPending()) Ps5ViolaReport(device);   /* 0.7.216.1233 */
+         }
+         {
+             PVOID objects[3] = { &g_Ps5Hp.Stop, ev, &g_Ps5Hp.ModeRequest };
+--- a/driver/kmd/pnp.c	2026-11-25 18:04:26.866102451 +0100
++++ b/driver/kmd/pnp.c	2026-11-30 10:32:09.131094175 +0100
+@@ -328,6 +328,7 @@
+     BoardMemoryStart(device); // Read-only self-check; never fails display start.
+ #if defined(BC250_PS5)
+     Ps5ClkSamplerStart(device);   // v10.16: GPU clock sampler (read-only counters); never fails the start
++    Ps5ViolaReport(device);       // 0.7.216.1233: after the RLC runs - ps5pwr enables the Pro's 30 WGPs or blocks the SMU
+     Ps5HotplugWaiterStart(device);   // v10.17: hotplug waiter (G05)
+ #endif
+     GuardStage(StageStartDone);
+@@ -749,6 +750,7 @@
+             HangDetectorResume();
+ #if defined(BC250_PS5)
+             Ps5ClkSamplerStart(device);   // v10.16: counters re-armed after D3
++            Ps5ViolaReport(device);       // 0.7.216.1233: the GPU was initialised again
+             Ps5HotplugWaiterStart(device);   // v10.17: hotplug waiter (G05)
+ #endif
+             InteropAdapterPower(device,DevicePowerState,ActionType);
+--- a/driver/kmd/bc250kmd.h	2026-11-28 18:54:37.280299510 +0100
++++ b/driver/kmd/bc250kmd.h	2026-11-30 10:32:09.131094175 +0100
+@@ -790,6 +790,7 @@
+ void GuardRecordStartFailed(NTSTATUS Status);
+ void GuardPs5Note(_In_z_ PCWSTR Name, ULONG Value);   // scaled-modes v3: Data\Ps5Modes\<Name> = Value (PASSIVE)
+ #if defined(BC250_PS5)
++void Ps5ViolaReport(_In_ BC250_DEVICE* Device);   // 0.7.216.1233 (wddm.c): Viola firmware state to ps5pwr (WGPs / SMU block)
+ void Ps5ClkSamplerStart(_In_ BC250_DEVICE* Device);   // v10.16 (wddm.c): GPU clock sampler thread, 2 s, read-only counters
+ void Ps5ClkSamplerStop(void);                         // joins the thread (KeWaitForSingleObject); idempotent, PASSIVE
+ void Ps5HotplugWaiterStart(_In_ BC250_DEVICE* Device); // v10.17 (wddm.c, G05 K1): waits on ps5pwr's PswHotplug event

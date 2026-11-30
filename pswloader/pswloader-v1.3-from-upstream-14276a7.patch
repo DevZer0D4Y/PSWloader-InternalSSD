@@ -1,0 +1,683 @@
+diff --git a/include/firmware.h b/include/firmware.h
+index fa79670..b9c7595 100644
+--- a/include/firmware.h
++++ b/include/firmware.h
+@@ -2,5 +2,6 @@
+ #define FIRMWARE_H
+ 
+ int dump_device_firmwares(const char *boot_file_path);
++int dump_ps5_pro_gpu_firmware(const char *boot_file_path);
+ 
+ #endif
+diff --git a/include/utils.h b/include/utils.h
+index 31b8482..d37d453 100644
+--- a/include/utils.h
++++ b/include/utils.h
+@@ -150,6 +150,8 @@ int pin_to_core(int n);
+ int pin_to_first_available_core(void);
+ void unpin(void);
+ void notify(const char *fmt, ...);
++void psw_log(const char *fmt, ...);
++void notify_banner(const char *msg);
+ void notify_internal(uint8_t *msg);
+ void enter_rest_mode(void);
+ 
+diff --git a/source/firmware.c b/source/firmware.c
+index e4a38d6..ded0f8a 100644
+--- a/source/firmware.c
++++ b/source/firmware.c
+@@ -411,7 +411,7 @@ write_failed:
+   return -1;
+ }
+ 
+-static int dump_ps5_pro_gpu_firmware(const char *boot_file_path) {
++int dump_ps5_pro_gpu_firmware(const char *boot_file_path) {
+   char boot_dir[512];
+ 
+   if (build_boot_dir(boot_file_path, boot_dir, sizeof(boot_dir)) < 0) {
+diff --git a/source/hv_defeat_1160.c b/source/hv_defeat_1160.c
+index f158a51..2b26c01 100644
+--- a/source/hv_defeat_1160.c
++++ b/source/hv_defeat_1160.c
+@@ -648,6 +648,6 @@ int hv_defeat_1160(void *shellcode_kernel, size_t shellcode_kernel_len) {
+    * the #GP/#SX copy-and-transfer chain after NPT has been disabled. */
+   kwrite64(kg(env_offset.ACPIGBL_FACS), kg(env_offset.ACPIGBL_FACS) - 8);
+ 
+-  notify("%04x Linux wake chain armed\n", fw);
++  notify("%04x firmware wake chain armed\n", fw);
+   return 0;
+ }
+diff --git a/source/loader.c b/source/loader.c
+index 4f5d799..afec221 100644
+--- a/source/loader.c
++++ b/source/loader.c
+@@ -1,5 +1,4 @@
+ #include "loader.h"
+-#include "bluetooth.h"
+ #include "config.h"
+ #include "firmware.h"
+ #include "linux.h"
+@@ -13,54 +12,24 @@
+ #include <sys/stat.h>
+ 
+ const char *file_paths[] = {
+-    "/mnt/usb0/",           "/mnt/usb1/",           "/mnt/usb2/",
+-    "/mnt/usb3/",           "/mnt/usb0/PS5/Linux/", "/mnt/usb1/PS5/Linux/",
+-    "/mnt/usb2/PS5/Linux/", "/mnt/usb3/PS5/Linux/",
++    /* PSWloader v1.0.2: internal storage first, then USB; the older layouts follow so existing installs still start */
++    "/data/pswloader/",
++    "/mnt/usb0/PSW/",
++    "/mnt/usb1/PSW/",
++    "/mnt/usb2/PSW/",
++    "/mnt/usb3/PSW/",
++    "/data/1360uefi/",
++    "/mnt/usb0/PS5/Windows11/native-test/",
++    "/mnt/usb1/PS5/Windows11/native-test/",
++    "/mnt/usb2/PS5/Windows11/native-test/",
++    "/mnt/usb3/PS5/Windows11/native-test/"
+ };
+ 
+ long find_and_get_size_of_file(const char *filename, char *found_path);
+ int find_and_read_file(const char *filename, void *buf, size_t bufsize);
+ 
++/* PSWloader never reads the global path-override.txt. */
+ static const char *get_overridden_filename(const char *filename) {
+-  static int state = 0;
+-  static char *overrides_start = nullptr;
+-  static char *overrides_end = nullptr;
+-
+-  if (state == 0) {
+-    state = 1;
+-    char found_path[256];
+-    ssize_t size = find_and_get_size_of_file("path-override.txt", found_path);
+-    if (size > 0) {
+-      overrides_start = malloc(size + 1);
+-      if (overrides_start == nullptr)
+-        return filename;
+-      overrides_end = overrides_start + size + 1;
+-      if (read_file(found_path, overrides_start, size) == size) {
+-        state = 2;
+-        // make sure the last string is null-terminated
+-        overrides_start[size] = 0;
+-        // accept both LF and CRLF line endings
+-        for (char *p = overrides_start; p < overrides_end; p++)
+-          if (*p == '\n' || *p == '\r')
+-            *p = 0;
+-      }
+-    }
+-  }
+-
+-  // overrides not found, or unreadable, or currently looking for it
+-  if (state == 1)
+-    return filename;
+-
+-  size_t needle_len = strlen(filename);
+-  for (const char *p = overrides_start; p < overrides_end;) {
+-    size_t haystack_len = strlen(p);
+-    if (haystack_len > needle_len && !strncmp(p, filename, needle_len) &&
+-        p[needle_len] == '=')
+-      return p + needle_len + 1;
+-    p += haystack_len + 1;
+-  }
+-
+-  // haven't found an override, return original filename
+   return filename;
+ }
+ 
+@@ -104,12 +73,18 @@ int find_and_read_file(const char *filename, void *buf, size_t bufsize) {
+ }
+ 
+ int read_file(const char *path, void *buf, size_t bufsize) {
++  if (bufsize > 16 * 1024 * 1024) return -1;
+   int fd = open(path, O_RDONLY);
+-  if (fd < 0)
+-    return fd;
+-  int r = read(fd, buf, bufsize);
++  if (fd < 0) return -1;
++  size_t done = 0;
++  while (done < bufsize) {
++    ssize_t got = read(fd, (char *)buf + done, bufsize - done);
++    if (got < 0) { close(fd); return -1; }
++    if (got == 0) break;
++    done += (size_t)got;
++  }
+   close(fd);
+-  return r;
++  return (int)done;
+ }
+ 
+ /* Some USB bridges/FAT paths report st_size == 0 for a valid file. The old code
+@@ -157,90 +132,224 @@ void trim_newline(char *s) {
+   }
+ }
+ 
++__asm__(
++  ".section .rodata\n"
++  ".balign 16\n"
++  ".global _psw_kernel_start\n"
++  "_psw_kernel_start:\n"
++  ".incbin \"pswloader-kernel.bin\"\n"
++  ".global _psw_kernel_end\n"
++  "_psw_kernel_end:\n"
++  ".balign 16\n"
++  ".global _psw_upl_start\n"
++  "_psw_upl_start:\n"
++  ".incbin \"pswloader-upl.bin\"\n"
++  ".global _psw_upl_end\n"
++  "_psw_upl_end:\n"
++  ".previous\n"
++);
++extern const unsigned char _psw_kernel_start[], _psw_kernel_end[];
++extern const unsigned char _psw_upl_start[], _psw_upl_end[];
++
++/* v1.0.5: version of a PSWloader firmware image = the patch number in its UTF-16 string "PSWloader v1.0.N"
++ * ("PSWloader v1.0" alone = 0); -1 if the image carries no such string (build from before v1.0). */
++static int psw_fw_version(const unsigned char *b, size_t n) {
++  static const char tag[] = "PSWloader v1.0";
++  size_t tl = sizeof(tag) - 1;
++  for (size_t i = 0; i + 2 * tl + 4 <= n; i++) {
++    size_t k = 0;
++    while (k < tl && b[i + 2 * k] == (unsigned char)tag[k] && b[i + 2 * k + 1] == 0) k++;
++    if (k != tl) continue;
++    size_t j = i + 2 * tl;
++    if (b[j] != '.' || b[j + 1] != 0) return 0;
++    int v = 0, d = 0;
++    for (j += 2; j + 1 < n && b[j] >= '0' && b[j] <= '9' && b[j + 1] == 0 && d < 4; j += 2, d++) v = v * 10 + (b[j] - '0');
++    return d ? v : 0;
++  }
++  return -1;
++}
++
++/* v1.0.5: firmware revision from the ASCII marker "PSWFWREV:rA.B.C" as A*1000000+B*1000+C; -1 without it. */
++static long psw_fw_rev(const unsigned char *b, size_t n) {
++  static const char tag[] = "PSWFWREV:r";
++  size_t tl = sizeof(tag) - 1;
++  for (size_t i = 0; i + tl + 5 <= n; i++) {
++    if (memcmp(b + i, tag, tl) != 0 || b[i + tl] < '0' || b[i + tl] > '9') continue;
++    long part[3] = {0, 0, 0}; int k = 0; size_t j = i + tl;
++    while (j < n && k < 3) {
++      int d = 0;
++      while (j < n && b[j] >= '0' && b[j] <= '9' && d < 4) { part[k] = part[k] * 10 + (b[j] - '0'); j++; d++; }
++      if (!d) return -1;
++      k++;
++      if (k < 3) { if (j < n && b[j] == '.') j++; else return -1; }
++    }
++    return k == 3 ? part[0] * 1000000 + part[1] * 1000 + part[2] : -1;
++  }
++  return -1;
++}
++
+ int fetch_linux(struct linux_info *info) {
+   char bzimage_path[256];
+   char initrd_path[256];
+ 
+-  ssize_t bzimage_size = find_and_get_size_of_file("bzImage", bzimage_path);
+-  if (bzimage_size < 0) {
+-    notify("File bzImage not found at default paths - Aborting\n");
+-    return -1;
++  /* v1.0.4: external files in /data/pswloader/ or USB PSW/ override if present; otherwise use embedded firmware so
++   * PSWloader.elf always starts standalone (even with an NTFS-only USB stick or no USB stick at all).
++   * v1.3: backported PR #107 zero-size USB file read (read_file_until_eof when stat reports st_size == 0). */
++  long bzimage_length = find_and_get_size_of_file("pswloader-kernel.bin", bzimage_path);
++  if (bzimage_length < 0) bzimage_length = find_and_get_size_of_file("bzImage.ps5-uefi", bzimage_path);
++  long initrd_length = find_and_get_size_of_file("pswloader-upl.bin", initrd_path);
++  if (initrd_length < 0) initrd_length = find_and_get_size_of_file("ps5-upl.bin", initrd_path);
++
++  int use_emb_kernel = (bzimage_length < 0);
++  int use_emb_upl = (initrd_length < 0);
++  /* v1.0.5: an external firmware OLDER than the built-in one is skipped - kernel and UEFI firmware are taken from this ELF. */
++  if (!use_emb_upl && initrd_length >= 0 && initrd_length <= 16 * 1024 * 1024) {
++    size_t cap = initrd_length ? (size_t)initrd_length : (16u << 20);
++    void *tmp = mmap(NULL, ALIGN_UP(cap, PAGE_SIZE), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
++    if (tmp != MAP_FAILED) {
++      int got = read_file_until_eof(initrd_path, tmp, cap);
++      if (got >= 4096) {
++        size_t tl = (size_t)got;
++        initrd_length = (long)tl;
++        int ev = psw_fw_version(tmp, tl), bv = psw_fw_version(_psw_upl_start, (size_t)(_psw_upl_end - _psw_upl_start));
++        long er = psw_fw_rev(tmp, tl), br = psw_fw_rev(_psw_upl_start, (size_t)(_psw_upl_end - _psw_upl_start));
++        if (br >= 0) {
++          if (er < br) {
++            if (er >= 0) notify("PSWloader: older firmware r%ld.%ld.%ld in %s ignored, using the built-in r%ld.%ld.%ld\n",
++                                er / 1000000, er / 1000 % 1000, er % 1000, initrd_path, br / 1000000, br / 1000 % 1000, br % 1000);
++            else notify("PSWloader: old firmware without revision in %s ignored, using the built-in one\n", initrd_path);
++            use_emb_upl = 1; use_emb_kernel = 1;
++          }
++        } else if (bv >= 0 && ev < bv) {
++          if (ev >= 0) notify("PSWloader: older firmware v1.0.%d in %s ignored, using the built-in v1.0.%d\n", ev, initrd_path, bv);
++          else notify("PSWloader: old firmware without version in %s ignored, using the built-in v1.0.%d\n", initrd_path, bv);
++          use_emb_upl = 1; use_emb_kernel = 1;
++        } else if (ev == bv && br >= 0 && er < br) {
++          notify("PSWloader: older firmware revision in %s ignored, using the built-in one\n", initrd_path);
++          use_emb_upl = 1; use_emb_kernel = 1;
++        }
++      }
++      munmap(tmp, ALIGN_UP(cap, PAGE_SIZE));
++    }
+   }
+-
+-  /* A valid file can still report st_size == 0 through some USB bridges/FAT
+-   * paths; fall back to read-until-EOF and take the real length from read(). */
+-  size_t bzimage_map = bzimage_size ? ALIGN_UP((size_t)bzimage_size, PAGE_SIZE)
+-                                    : (64u << 20);
+-  void *bzimage = mmap(NULL, bzimage_map, PROT_READ | PROT_WRITE,
+-                       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+-  if (bzimage == MAP_FAILED) {
+-    int e = errno;
+-    notify("[-] Error could not allocate bzimage (%d bytes, errno %d).\n",
+-           (int)bzimage_map, e);
+-    return -1;
++  if (!use_emb_kernel && bzimage_length == 0) {
++    void *tmp = mmap(NULL, 16u << 20, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
++    if (tmp != MAP_FAILED) {
++      int got = read_file_until_eof(bzimage_path, tmp, 16u << 20);
++      if (got > 0) bzimage_length = (long)got;
++      munmap(tmp, 16u << 20);
++    }
+   }
++  if (use_emb_kernel) bzimage_length = (long)(_psw_kernel_end - _psw_kernel_start);
++  if (use_emb_upl) initrd_length = (long)(_psw_upl_end - _psw_upl_start);
+ 
+-  int bzimage_got = read_file_until_eof(bzimage_path, bzimage, bzimage_map);
+-  if (bzimage_got <= 0) {
+-    notify("Something went wrong while reading bzImage - Aborting\n");
++  if (bzimage_length < 2048 + 512 || bzimage_length > 16 * 1024 * 1024 ||
++      initrd_length < 4096 || initrd_length > 16 * 1024 * 1024) {
++    notify("PSWloader: firmware files missing or invalid; aborting\n");
+     return -1;
+   }
+-  if (bzimage_size == 0)
+-    notify("[*] bzImage stat size was 0; read %d bytes until EOF.\n",
+-           bzimage_got);
+-  bzimage_size = bzimage_got;
+-
+-  ssize_t initrd_size = find_and_get_size_of_file("initrd.img", initrd_path);
+-  if (initrd_size < 0) {
+-    notify("File initrd.img not found at default paths - Aborting\n");
+-    return -1;
++  size_t bzimage_size = (size_t)bzimage_length;
++  size_t upl_size = (size_t)initrd_length;
++  size_t wfw_size = 0;
++  size_t wfw_total = 0;
++  if (env_offset.PS5_WIFI_FW_OFFSET != 0 && env_offset.PS5_WIFI_FW_SIZE >= 0x1000 &&
++      env_offset.PS5_WIFI_FW_SIZE <= 0x100000) {
++    wfw_size = (size_t)env_offset.PS5_WIFI_FW_SIZE;
++    wfw_total = ALIGN_UP((size_t)16 + wfw_size, PAGE_SIZE);
+   }
+-
+-  size_t initrd_map = initrd_size ? ALIGN_UP((size_t)initrd_size, PAGE_SIZE)
+-                                  : (512u << 20);
+-  void *initrd = mmap(NULL, initrd_map, PROT_READ | PROT_WRITE,
++  size_t initrd_size = wfw_total ? (ALIGN_UP(upl_size, PAGE_SIZE) + wfw_total) : upl_size;
++  void *bzimage = mmap(NULL, ALIGN_UP(bzimage_size, PAGE_SIZE), PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+-  if (initrd == MAP_FAILED) {
+-    int e = errno;
+-    notify("[-] Error could not allocate initrd (%d bytes, errno %d).\n",
+-           (int)initrd_map, e);
++  if (bzimage == MAP_FAILED) return -1;
++  void *initrd = mmap(NULL, ALIGN_UP(initrd_size, PAGE_SIZE), PROT_READ | PROT_WRITE,
++                     MAP_SHARED | MAP_ANONYMOUS, -1, 0);
++  if (initrd == MAP_FAILED) return -1;
++  if (use_emb_kernel) {
++    memcpy(bzimage, _psw_kernel_start, bzimage_size);
++    printf("PSWloader: using embedded pswloader-kernel.bin (%zu bytes)\n", bzimage_size);
++  } else if (read_file_until_eof(bzimage_path, bzimage, bzimage_size) != (int)bzimage_size) {
++    notify("PSWloader: firmware files could not be read completely; aborting\n");
+     return -1;
+   }
+-
+-  int initrd_got = read_file_until_eof(initrd_path, initrd, initrd_map);
+-  if (initrd_got <= 0) {
+-    notify("Something went wrong while reading initrd - Aborting\n");
++  if (use_emb_upl) {
++    memcpy(initrd, _psw_upl_start, upl_size);
++    printf("PSWloader: using embedded pswloader-upl.bin (%zu bytes)\n", upl_size);
++  } else if (read_file_until_eof(initrd_path, initrd, upl_size) != (int)upl_size) {
++    notify("PSWloader: firmware files could not be read completely; aborting\n");
+     return -1;
+   }
+-  if (initrd_size == 0)
+-    notify("[*] initrd stat size was 0; read %d bytes until EOF.\n",
+-           initrd_got);
+-  initrd_size = initrd_got;
+-
+-  if (dump_device_firmwares(initrd_path) < 0) {
+-    notify(
+-        "Something went wrong while dumping device firmwares - Continuing\n");
++  const unsigned char *header = bzimage;
++  unsigned body = (unsigned)header[0x1f4] | ((unsigned)header[0x1f5] << 8) |
++                  ((unsigned)header[0x1f6] << 16) | ((unsigned)header[0x1f7] << 24);
++  if (header[0x1f1] != 3 || memcmp(header + 0x202, "HdrS", 4) ||
++      body != (bzimage_size - 2048) / 16 || (bzimage_size - 2048) % 16 ||
++      memcmp(initrd, "PS5UPL01", 8)) {
++    notify("PSWloader: firmware file has an unexpected format; aborting\n");
++    return -1;
++  }
++  /* Append console's own IW620 Wi-Fi firmware inside the initrd buffer right after
++   * the page-aligned UPL ("PS5WFW01" + size + crc32) so both 11.60 alias staging
++   * and all other firmware wake copies carry it into the UEFI reserved arena. */
++  if (wfw_total) {
++    uint8_t *wbuf = (uint8_t *)initrd + ALIGN_UP(upl_size, PAGE_SIZE);
++    uint32_t wsize = (uint32_t)wfw_size;
++    memset(wbuf, 0, wfw_total);
++    memcpy(wbuf, "PS5WFW01", 8);
++    memcpy(wbuf + 8, &wsize, 4);
++    kread(get_offset_va(env_offset.PS5_WIFI_FW_OFFSET), wbuf + 16, wsize);
++    uint32_t crc = 0xFFFFFFFFu;
++    for (uint32_t k = 0; k < wsize; k++) {
++      crc ^= wbuf[16 + k];
++      for (int b = 0; b < 8; b++)
++        crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
++    }
++    crc = ~crc;
++    memcpy(wbuf + 12, &crc, 4);
++    printf("PSWloader: staged PS5 Wi-Fi firmware (%u bytes, crc=%08x)\n", wsize, crc);
++  }
++  /* v1.3 PS5 Pro: dump the 8 patched Viola GPU microcode blobs (viola_*.bin) onto the first
++   * writable USB PSW/ folder so Windows bc250kmd.sys can run native Viola 60-CU mode. */
++  if (get_kit_type() == KIT_RETAIL_PRO && env_offset.PS5_PRO_GPU_FW_OFFSET != 0) {
++    static const char *const usb_psw[] = {
++      "/mnt/usb0/PSW/pswloader-upl.bin", "/mnt/usb1/PSW/pswloader-upl.bin",
++      "/mnt/usb2/PSW/pswloader-upl.bin", "/mnt/usb3/PSW/pswloader-upl.bin",
++    };
++    int dumped = 0;
++    for (int u = 0; u < 4; u++) {
++      char dir[48];
++      snprintf(dir, sizeof(dir), "/mnt/usb%d/PSW", u);
++      struct stat st;
++      if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) {
++        if (dump_ps5_pro_gpu_firmware(usb_psw[u]) == 0) {
++          psw_log("PS5 Pro: dumped Viola GPU firmware (8 files) to %s/lib/firmware/amdgpu/\n", dir);
++          dumped = 1;
++          break;
++        }
++      }
++    }
++    if (!dumped)
++      psw_log("PS5 Pro: no writable USB PSW/ folder found for Viola GPU firmware dump (driver will use Cyan Skillfish fallback)\n");
+   }
+ 
+-  if (dump_bluetooth_pairings(initrd_path) < 0)
+-    notify("Could not export Bluetooth pairings - Continuing\n");
+-
+-  size_t vram_size;
++  /* PSWloader v1.3: Windows default carve-out 4 GiB on all consoles including PS5 Pro (16 GB GDDR6).
++   * Together with bc250kmd WDDM 2.0 UMA unified budget this gives 4 GiB guaranteed dedicated VRAM
++   * plus ~12 GiB system RAM (with shared system memory on top). vram.txt (hex bytes) still overrides;
++   * accepted are multiples of 16 MiB from 512 MiB to 4 GiB. */
++  size_t vram_default = (4ULL << 30);
++  size_t vram_size = vram_default;
++  const char *vram_from = "default";
+   char buf_vram[16] = {};
+   int ret = find_and_read_file("vram.txt", buf_vram, sizeof(buf_vram) - 1);
+-  if (ret < 0) {
+-    printf(
+-        "File vram.txt not found at default paths - Using static fallback\n");
+-    vram_size = VRAM_SIZE;
+-  } else {
++  if (ret >= 0) {
+     trim_newline(buf_vram);
+-    vram_size = strtoull(buf_vram, NULL, 16);
+-    if (vram_size == 0) {
+-      printf("Seems like the configured vram value is wrong - Using static "
+-             "fallback\n");
+-      vram_size = VRAM_SIZE;
+-    }
++    size_t v = strtoull(buf_vram, NULL, 16);
++    if (v >= (512ULL << 20) && v <= (4ULL << 30) && (v & ((16ULL << 20) - 1)) == 0) {
++      vram_size = v;
++      vram_from = "vram.txt";
++    } else
++      psw_log("vram.txt value '%s' ignored (hex bytes, 20000000..100000000, multiple of 1000000)\n", buf_vram);
+   }
++  psw_log("VRAM carve-out %lu MiB (%s)\n", (unsigned long)(vram_size >> 20), vram_from);
+ 
+   char cmdline[2048] = {};
+   ret = find_and_read_file("cmdline.txt", cmdline, sizeof(cmdline) - 1);
+@@ -269,10 +378,10 @@ int fetch_linux(struct linux_info *info) {
+         ALIGN_UP(initrd_size, PAGE_SIZE));
+     if (staged) {
+       if (staged == STAGING_REBOOT_FIRST_1160)
+-        notify("11.60 Linux alias staging failed. Nothing is armed. Cold "
++        notify("11.60 firmware alias staging failed. Nothing is armed. Cold "
+                "reboot before trying again.\n");
+       else
+-        notify("11.60 Linux alias staging failed. Nothing is armed, so the "
++        notify("11.60 firmware alias staging failed. Nothing is armed, so the "
+                "loader can be run again.\n");
+       munmap(initrd, ALIGN_UP(initrd_size, PAGE_SIZE));
+       munmap(bzimage, ALIGN_UP(bzimage_size, PAGE_SIZE));
+diff --git a/source/loader_staging_1160.c b/source/loader_staging_1160.c
+index 66d5d88..15e3e43 100644
+--- a/source/loader_staging_1160.c
++++ b/source/loader_staging_1160.c
+@@ -26,9 +26,9 @@ static_assert(PAGE_SIZE == X86_PAGE_SIZE * 4,
+  */
+ static_assert(cave_bzImage + MAX_COMBINED_MAPPING <=
+                   hv_base_rsp - hv_stack_size,
+-              "staged Linux files would reach the HV stacks");
++              "staged firmware files would reach the HV stacks");
+ static_assert(cave_bzImage + MAX_COMBINED_MAPPING <= cave + 0x40000000ULL,
+-              "staged Linux files would leave the HV identity leaf");
++              "staged firmware files would leave the HV identity leaf");
+ 
+ /* CODE_CAVE_CAPACITY in hv_defeat_1160.c; the Makefile holds the wake blob,
+  * with its args and globals, to the same 20480 bytes. */
+@@ -336,7 +336,7 @@ static int tx_alloc_table(struct alias_tx_1160 *tx, uint64_t *pa_out) {
+   /* This can come after alias writes, which the caller then rolls back. */
+   if (attempt == TABLE_ATTEMPTS_1160) {
+     notify("11.60 loader refused staging: alias table page 0x%llx is inside "
+-           "the Linux copy range or under the #SX stack page.\n",
++           "the firmware copy range or under the #SX stack page.\n",
+            (unsigned long long)pa);
+     fflush(stdout);
+     return -1;
+@@ -477,7 +477,7 @@ static void tx_release_backing(struct alias_tx_1160 *tx) {
+ static int refuse_in_wake_copy_1160(const char *what, uint64_t pa) {
+   if (pa_in_wake_copy_1160(pa)) {
+     refused_until_reboot_1160 = 1;
+-    notify("11.60 loader refused staging: %s 0x%llx is inside the Linux copy "
++    notify("11.60 loader refused staging: %s 0x%llx is inside the firmware copy "
+            "range. Reboot before trying again.\n",
+            what, (unsigned long long)pa);
+     fflush(stdout);
+@@ -752,7 +752,7 @@ static int build_alias_plan(const struct linux_info *info, void *bzimage,
+   /* These pages come from this run's mmap, so another run may get others. */
+   if (overwritten != 0) {
+     notify("11.60 loader refused staging: %zu source pages would be "
+-           "overwritten by the Linux copy, first page %zu at 0x%llx. Run the "
++           "overwritten by the firmware copy, first page %zu at 0x%llx. Run the "
+            "loader again.\n",
+            overwritten, first_overwritten,
+            (unsigned long long)pages[first_overwritten].source_pa);
+diff --git a/source/main.c b/source/main.c
+index b6e1372..d549074 100644
+--- a/source/main.c
++++ b/source/main.c
+@@ -1,3 +1,7 @@
++#ifndef PSW_RELEASE_DATE
++#define PSW_RELEASE_DATE "2026-11-30"
++#endif
++#include <stdio.h>   /* v1.2: snprintf in report_previous_start */
+ #include "hv_defeat_0304.h"
+ #include "hv_defeat_0506.h"
+ #include "hv_defeat_0607.h"
+@@ -13,32 +17,74 @@
+ // files are staged, so it must not exit after that.
+ static int fail_after_staging(void) {
+   if (PS5_FW_IS_11XX(fw)) {
+-    notify("Linux files are still staged. Cold reboot before trying again.\n");
++    notify("PSWloader: firmware is still staged. Cold reboot before trying again.\n");
+     while (1)
+       sleep(30);
+   }
+   return -1;
+ }
+ 
++/* v1.2 (a console can power off ~15 s after the wake without any firmware log): the bootstrap leaves a breadcrumb
++ * at 0x111000000 ("PSWBOOT1": 1 entered, 2 handoff ready, 3 UEFI started, other values = stop code) and the firmware a
++ * progress cell at 0x111000400 ("PSWPROG1", firmware/ps5-progress.h: 0x10xx HDMI/ICC, 0x11xx fan table, 0x12xx boot path).
++ * Both live in the loader's reserved RAM; if they survived the power-off, their values say how far the last start got.
++ * Read before anything is staged, written to the log, then cleared. Missing cells prove nothing (RAM is not kept). */
++static void report_previous_start(void) {
++  uint64_t b[5] = {0}, g[12] = {0};
++  kread(dmap + 0x111000000ULL, b, sizeof(b));
++  kread(dmap + 0x111000400ULL, g, sizeof(g));
++  if (b[0] == 0x31544f4f42575350ULL)
++    psw_log("previous start: bootstrap breadcrumb 0x%llx (1 entered, 2 handoff ready, 3 UEFI started, other = stop code), "
++            "error 0x%llx rip 0x%llx cr2 0x%llx\n", (unsigned long long)b[1], (unsigned long long)b[2],
++            (unsigned long long)b[3], (unsigned long long)b[4]);
++  else
++    psw_log("previous start: no bootstrap breadcrumb in RAM\n");
++  if (g[0] == 0x31474f5250575350ULL) {
++    unsigned long long n = g[2] < 8 ? g[2] : 8;
++    char ring[8 * 8 + 1] = {0};
++    int at = 0;
++    for (unsigned long long i = 0; i < n && at < (int)sizeof(ring) - 8; i++)
++      at += snprintf(ring + at, sizeof(ring) - (size_t)at, " %llx", (unsigned long long)g[4 + ((g[2] - n + i) & 7)]);
++    psw_log("previous start: firmware progress 0x%llx after %llu step(s), last steps:%s\n", (unsigned long long)g[1],
++            (unsigned long long)g[2], ring);
++  } else
++    psw_log("previous start: no firmware progress cell in RAM\n");
++  kwrite64(dmap + 0x111000000ULL, 0);
++  kwrite64(dmap + 0x111000400ULL, 0);
++}
++
+ int main(void) {
++  /* PSWloader v1.0: name and version first */
++  /* the ELF carries a release date, no version - it stays the same across firmware updates (the firmware
++   * updates itself from the EFI partition, written by the Windows updater) */
++  notify_banner("Welcome to PSWloader!\nRelease " PSW_RELEASE_DATE "\n");
++
++  psw_log("---- PSWloader.elf release %s started\n", PSW_RELEASE_DATE);
+   if (setup_env()) {
+-    notify("Something went wrong while initiating.\nPlease make sure your fw "
+-           "is supported.");
++    notify("PSWloader: initialization failed.\nPlease make sure your firmware "
++           "is supported and kstuff/etaHEN is not running.\n");
+     return -1;
+   }
+ 
++  psw_log("system software %x.%02x, environment ready\n", fw >> 8, fw & 0xFF);
++  report_previous_start();
++  /* v1.3: PS5 Pro (Viola) full support (3 GiB default VRAM carve-out, UEFI + bc250kmd 13DA/13DC). */
++  if (get_kit_type() == KIT_RETAIL_PRO)
++    psw_log("PS5 Pro (Viola) detected - full v1.3 support enabled\n");
+   if (fetch_linux(&linux_i)) {
+-    notify("Something went wrong while installing linux files.\n");
++    notify("PSWloader: failed to stage firmware files.\n");
+     return -1;
+   }
+ 
+   void *shellcode_kernel;
+   size_t shellcode_kernel_len;
++  psw_log("firmware staged, preparing the resume path\n");
+   if (prepare_resume(&shellcode_kernel, &shellcode_kernel_len)) {
+     notify("Something went wrong while preparing resume.\n");
+     return fail_after_staging();
+   }
+ 
++  psw_log("resume path ready, hypervisor step for %x.%02x starts\n", fw >> 8, fw & 0xFF);
+   if ((0x0300 <= fw) && (fw < 0x0500)) {
+     if (hv_defeat_0304(shellcode_kernel, shellcode_kernel_len))
+       goto err;
+@@ -59,11 +105,14 @@ int main(void) {
+     goto err;
+   }
+ 
+-  notify("Finished preparation. Going to rest mode in 5 seconds.\nPlease wait "
+-         "for the orange light to stop "
+-         "blinking and then wakeup to Linux :)\n");
++  /* PSWloader v1.0.3: the messages stay separate as before; GameOS shows them one after the other,
++   * so the last one was still on screen when the 5 s were over - the wait is 7 s now (announced as such). */
++  notify_banner("Starting UEFI Boot Manager in 7 seconds...\n");
++  notify_banner("When the orange light stays on, wake the console from rest mode.\n");
+ 
+-  sleep(5);
++  psw_log("hypervisor step done, rest mode in 7 s - the firmware starts when the console is woken\n");
++  sleep(7);
++  psw_log("entering rest mode now\n");
+   enter_rest_mode();
+ 
+   while (1) {
+diff --git a/source/utils.c b/source/utils.c
+index 5b8c02e..5f42f36 100644
+--- a/source/utils.c
++++ b/source/utils.c
+@@ -17,8 +17,8 @@ uint32_t fw;
+ struct linux_info linux_i;
+ 
+ int setup_env(void) {
+-  notify("Welcome to ps5-linux-loader. We'll defeat HV and prepare the system "
+-         "to boot Linux on sleep resume.\n");
++  notify("PSWloader: preparing the console to start the UEFI firmware when it wakes "
++         "from rest mode.\n");
+   if (set_offsets())
+     return -1;
+   if (init_global_vars())
+@@ -363,6 +363,42 @@ void unpin(void) {
+   cpuset_setaffinity(3, 1, -1, 0x10, (const cpuset_t *)m);
+ }
+ 
++/* every step goes to pswloader-elf.log
++ * in /data/pswloader/ and in a PSW/ folder on USB drives 0-3, written with fsync at once - when the console stops in the
++ * middle, the last line says where. The file starts again when it is larger than 256 KiB. */
++#include <fcntl.h>
++#include <time.h>
++void psw_log(const char *fmt, ...) {
++  static const char *const dirs[] = {"/data/pswloader/", "/mnt/usb0/PSW/", "/mnt/usb1/PSW/", "/mnt/usb2/PSW/", "/mnt/usb3/PSW/"};
++  static int first = 1;
++  char line[1024], path[96];
++  struct stat st;
++  time_t now = time(NULL);
++  struct tm tmv;
++  gmtime_r(&now, &tmv);
++  int n = snprintf(line, sizeof(line), "%04d-%02d-%02d %02d:%02d:%02d UTC  ", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
++                   tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
++  va_list args;
++  va_start(args, fmt);
++  if (n > 0 && n < (int)sizeof(line)) vsnprintf(line + n, sizeof(line) - (size_t)n, fmt, args);
++  va_end(args);
++  size_t len = strlen(line);
++  if (len && line[len - 1] != '\n' && len + 1 < sizeof(line)) { line[len++] = '\n'; line[len] = 0; }
++  if (first) mkdir("/data/pswloader", 0777);
++  for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
++    if (stat(dirs[i], &st) != 0 || !S_ISDIR(st.st_mode)) continue;
++    snprintf(path, sizeof(path), "%spswloader-elf.log", dirs[i]);
++    int flags = O_WRONLY | O_CREAT | O_APPEND;
++    if (first && stat(path, &st) == 0 && st.st_size > 256 * 1024) flags |= O_TRUNC;
++    int fd = open(path, flags, 0644);
++    if (fd < 0) continue;
++    (void)write(fd, line, len);
++    fsync(fd);
++    close(fd);
++  }
++  first = 0;
++}
++
+ void notify(const char *fmt, ...) {
+   static char buffer[2048];
+   va_list args;
+@@ -371,8 +407,20 @@ void notify(const char *fmt, ...) {
+   vsnprintf(buffer, sizeof(buffer), fmt, args);
+   va_end(args);
+ 
+-  notify_internal((uint8_t *)buffer);
++  /* PSWloader: only failures pop up; progress/diagnostics go to the log only. */
++  if (strstr(buffer, "wrong") || strstr(buffer, "Abort") || strstr(buffer, "failed") || strstr(buffer, "refused") ||
++      strstr(buffer, "not found") || strstr(buffer, "Cold reboot") || strstr(buffer, "Error") || strstr(buffer, "error") ||
++      strstr(buffer, "Only the retail") || strstr(buffer, "Could not"))
++    notify_internal((uint8_t *)buffer);
+   printf("%s", buffer);
++  psw_log("%s", buffer);
++}
++
++/* The one message shown on the normal path. */
++void notify_banner(const char *msg) {
++  notify_internal((uint8_t *)msg);
++  printf("%s", msg);
++  psw_log("%s", msg);
+ }
+ 
+ void notify_internal(uint8_t *msg) {

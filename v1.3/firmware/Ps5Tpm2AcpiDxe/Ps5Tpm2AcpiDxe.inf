@@ -1,0 +1,37 @@
+## @file
+#  Ps5Tpm2AcpiDxe (PSWloader v1.3-beta):
+#  Reserves a 4 KB CRB memory region (< 4 GB), initializes the TCG PC Client CRB registers,
+#  and publishes standard ACPI TPM2 (StartMethod=7 CRB) + SSDT (\_SB.TPM0, MSFT0101) tables
+#  so Windows 11 native tpm.sys binds cleanly to the PS5 Software TPM 2.0 provider (ps5tpm.sys).
+#  SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+##
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps5Tpm2AcpiDxe
+  FILE_GUID      = 9b5d3f20-8e4c-4a93-c02f-24716c118d66
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 1.3
+  ENTRY_POINT    = Ps5Tpm2AcpiEntry
+
+[Sources]
+  Ps5Tpm2AcpiDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  BaseMemoryLib
+  DebugLib
+
+[Protocols]
+  gEfiAcpiTableProtocolGuid
+
+[Guids]
+  gEfiGlobalVariableGuid
+
+[Depex]
+  gEfiAcpiTableProtocolGuid AND gEfiVariableWriteArchProtocolGuid

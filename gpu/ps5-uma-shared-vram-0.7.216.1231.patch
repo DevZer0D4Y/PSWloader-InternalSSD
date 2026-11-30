@@ -1,0 +1,23 @@
+--- a/driver/kmd/wddm.c
++++ b/driver/kmd/wddm.c
+@@ -5350,12 +5350,14 @@
+         descriptor->Flags.Aperture = 1;
+         descriptor->Flags.CacheCoherent = 1;
+         descriptor->Flags.CpuVisible = 1;
+-        // Revision 183: system memory reached through the aperture counts against the NON-local budget group
+-        // (d3dkmddi.h DXGK_SEGMENTFLAGS). With no segment in that group dxgkrnl reported a UMA-style budget:
+-        // local 11339 MiB = segments 1 + 3 + SharedSystemMemory - 768 MiB, non-local 0. A budget-sized client
+-        // then overflowed segment 1 by up to 3.4 GiB, and VidMm evicted into the RAM the OS runs on (trial 211,
+-        // K48). Placement is unchanged: segment ids, segment sets and the paging buffer segment stay as they were.
+-        descriptor->Flags.NonLocalBudgetGroup = 1;
++        // PSWloader v1.2.1 (PS5 unified-memory APU): default to UMA-style unified GPU budget
++        // (NonLocalBudgetGroup = 0) so dxgkrnl exposes Local + SharedSystemMemory (~10-11 GB) as
++        // the LOCAL budget while WDDM VidMm automatically evicts shared pages under RAM pressure
++        // (RAM keeps priority, hardware carve-out guarantees the 4 GB VRAM floor).
++        // Set HKLM\...\Services\bc250kmd\Parameters\UmaUnifiedBudget = 0 to revert to discrete split.
++        if (GuardReadSetting(L"UmaUnifiedBudget", 1u) == 0u) {
++            descriptor->Flags.NonLocalBudgetGroup = 1;
++        }
+         descriptor->BaseAddress.QuadPart = (LONGLONG)Device->WddmAperture.mc;
+         descriptor->CpuTranslatedAddress.QuadPart = (LONGLONG)0xFFFFFFFE00000000ull;
+         descriptor->Size = (SIZE_T)Device->WddmAperture.bytes;

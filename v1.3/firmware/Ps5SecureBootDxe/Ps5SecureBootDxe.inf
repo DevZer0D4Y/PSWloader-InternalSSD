@@ -1,0 +1,36 @@
+## @file
+#  Ps5SecureBootDxe (PSWloader v1.3-beta):
+#  Pre-enrolls UEFI Secure Boot db (Microsoft Windows Production PCA 2011 + UEFI CA 2011),
+#  KEK (PS5 Custom Platform Key CA + Microsoft KEK CA 2011), and self-signed PK (PS5 Custom
+#  Platform Key CA) on first boot in Setup Mode, transitioning UEFI cleanly to User Mode
+#  (SetupMode=0, SecureBoot=1) via upstream EDK2 AuthVariableLib before BDS starts bootmgfw.efi.
+#  SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+##
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps5SecureBootDxe
+  FILE_GUID      = 8a4c2e19-7d3b-4f82-b91e-13605b007c55
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 1.3
+  ENTRY_POINT    = Ps5SecureBootEntry
+
+[Sources]
+  Ps5SecureBootDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  SecurityPkg/SecurityPkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  DebugLib
+
+[Guids]
+  gEfiGlobalVariableGuid
+  gEfiImageSecurityDatabaseGuid
+
+[Depex]
+  gEfiVariableWriteArchProtocolGuid
