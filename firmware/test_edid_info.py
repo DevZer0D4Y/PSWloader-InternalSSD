@@ -65,6 +65,11 @@ def ref(e, quirk=False):
 class EdidInfoTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # firmware/testdata is not in git (.gitignore has *.bin). Without the dumps the helper gets a NULL FILE * and
+        # crashes (SIGSEGV), so name the missing files here instead.
+        missing = [str(p.relative_to(HERE.parent)) for p in EDIDS if not p.exists()]
+        if missing:
+            raise FileNotFoundError('FIXTURE MISSING: ' + ', '.join(missing) + ' (copy the EDID dumps into firmware/testdata)')
         cls.work = tempfile.TemporaryDirectory(); w = Path(cls.work.name)
         (w / 'h.c').write_text(HARNESS)
         subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I' + str(HERE), str(w / 'h.c'),

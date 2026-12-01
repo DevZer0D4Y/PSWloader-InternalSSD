@@ -1,0 +1,21 @@
+# C host tests that need companion sources or arguments, read by tools/stage0/run-host-tests.sh.
+# Columns (TAB separated):
+#   1. test, repo-relative path
+#   2. companion sources, relative to the test's folder, linked with it
+#   3. arguments: "-" = runs without any; "REQUIRED:n" = the test asserts n file arguments (EDID or mode dumps,
+#      not in git), so it is compiled here but not run
+# Companion sets were resolved from the undefined symbols of each link (clang -std=gnu11), and each one links.
+# C tests with a run-*.sh wrapper in their folder are not listed: the wrapper builds and runs them.
+firmware/test_720p144.c	ps5-display-mode.c flava3-video.c flava3-edid.c hdmi-commands.c flava3-prepare.c dcn201-timing.c dcn201-test-pattern.c	REQUIRED:1
+firmware/test_display_choice.c	ps5-display-mode.c dcn201-timing.c dcn201-test-pattern.c	REQUIRED:2
+firmware/test_display_mode.c	ps5-display-mode.c dcn201-timing.c dcn201-test-pattern.c	-
+firmware/test_display_mode_generic.c	ps5-display-mode.c dcn201-timing.c dcn201-test-pattern.c	-
+firmware/test_display_mode_polarity.c	ps5-display-mode.c dcn201-timing.c dcn201-test-pattern.c	-
+firmware/test_display_mode_ugreen.c	ps5-display-mode.c dcn201-timing.c dcn201-test-pattern.c	REQUIRED:2
+firmware/test_flava3_modes.c	flava3-edid.c ps5-display-mode.c flava3-video.c hdmi-commands.c flava3-prepare.c	-
+firmware/test_icc_linux_notify.c	icc-power.c icc-edid.c	REQUIRED:1
+drivers/ps5pwr/test_smu_mbox_bapm.c	smu-mbox.c	-
+drivers/ps5pwr/test_smu_mbox_boost.c	smu-mbox.c	-
+drivers/ps5pwr/test_smu_mbox_oc.c	smu-mbox.c	-
+drivers/ps5pwr/test_smu_mbox_viola.c	smu-mbox.c	-
+drivers/ps5pwr/test_smu_mbox_window.c	smu-mbox.c	-
