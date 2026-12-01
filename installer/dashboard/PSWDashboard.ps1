@@ -1191,7 +1191,10 @@ function Find-Update {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $hdr = @{ 'User-Agent' = 'PSWloader-Dashboard' }
     if ($beta) {
-      $all = @(Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=30" -Headers $hdr -TimeoutSec 15 | Where-Object { $_.tag_name -and -not $_.draft })
+      # v1.3.1: Windows PowerShell 5.1 puts the JSON array of Invoke-RestMethod into the pipeline as ONE object - filtered
+      # directly, $_ was the whole list and nothing passed ("No release found."). Through a variable the array is enumerated.
+      $resp = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=30" -Headers $hdr -TimeoutSec 15
+      $all = @($resp | Where-Object { $_.tag_name -and -not $_.draft })
       $rel = $null; foreach ($r in $all) { if (-not $rel -or (Compare-PswVersion ([string]$r.tag_name) ([string]$rel.tag_name)) -gt 0) { $rel = $r } }
     } else { $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $hdr -TimeoutSec 15 }
     if (-not $rel) { $u.UpdLatest.Text = '-'; $u.UpdLatestDate.Text = ''; $u.UpdState.Text = 'No release found.'; return }

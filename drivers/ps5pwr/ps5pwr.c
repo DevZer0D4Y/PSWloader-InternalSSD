@@ -1,6 +1,12 @@
 /*
  * ps5pwr - PS5 platform power/indicator driver for native Windows 11.
  *
+ * ps5pwr v1.28.0: generic display modes. IOCTL_PS5PWR_HP_PROGRAM_TIMING 0x8002a444 {size 28, clock_khz, h, hs, he, ht, v, vs, ve,
+ *       vt, hpos, vpos} programs the HDMI bridge for any timing the GPU driver (0.7.216.1235+) switches to: the recipe comes
+ *       from ps5_flava3_modex_for_timing (rules of PS5 Linux isHdmiModeValid: stock VIC 16/63/97 and 1440p, manual timing up
+ *       to 297 MHz, 1440-line geometry above), the same packets as IOCTL_PS5PWR_HP_PROGRAM for every whitelist mode (host
+ *       test); the timing stays the current mode of later hotplug replays. Output PS5PWR_HP_PROGRAM_OUT (mode_id ~0).
+ *       caps 0x100000.
  * ps5pwr v1.27.0: every PS5 Pro change of PS5 Linux turns on only with the Viola firmware, and a Pro under the Cyan
  *       Skillfish fallback loses its SMU mailbox. The GPU driver (0.7.216.1233+) reports at the end of its start, after
  *       the RLC runs, IOCTL_PS5PWR_GPU_FW 0x80026440 {size, viola_fw, gpu_id}. On a Pro: Viola firmware -> the 30 WGPs
@@ -262,11 +268,14 @@ typedef struct { PS5PWR_GFXCLK_OUT b; ULONG query_mhz, freq_mhz; } PS5PWR_GFXCLK
 #define IOCTL_PS5PWR_VERSION CTL_CODE(0x8002, 0x90A, METHOD_BUFFERED, FILE_READ_ACCESS)   /* v1.12.1 = 0x80026428 */
 typedef struct { ULONG size, major, minor, patch, caps; } PS5PWR_VERSION_OUT;
 #define PS5PWR_VER_MAJOR 1u
-#define PS5PWR_VER_MINOR 27u
+#define PS5PWR_VER_MINOR 28u
 #define PS5PWR_VER_PATCH 0u
-#define PS5PWR_CAPS (0x08u | 0x10u | 0x20u | 0x40u | 0x80u | 0x100u | 0x200u | 0x400u | 0x800u | 0x1000u | 0x2000u | 0x4000u | 0x8000u | 0x10000u | 0x20000u | 0x40000u | 0x80000u)   /* v1.27.0: 0x80000 GPU_FW (Viola WGPs / SMU block) */   /* v1.24.0: 0x40000 own LED mix (Led\Mix) */   /* v1.23.0: 0x20000 LED colour + brightness */   /* v1.22.0: 0x10000 CPU clock bridge */   /* v1.21.0: 0x8000 CpbDis cleared at start */   /* v1.18.0: 0x4000 hotplug FLAVA3+VERDE, on by default */   /* v1.17.0: 0x2000 PS5 Linux fan curve in the driver */   /* v1.16.0: 0x1000 warm restart left to the firmware */   /* v1.15.0: 0x400 op 21 boost window ceiling, 0x800 BAPM op 3 GFX CAC scale */   /* v1.14.0: 0x200 OC ops 7..20 */   /* v1.13: 0x100 hotplug pick + program */
+#define PS5PWR_CAPS (0x100000u | 0x08u | 0x10u | 0x20u | 0x40u | 0x80u | 0x100u | 0x200u | 0x400u | 0x800u | 0x1000u | 0x2000u | 0x4000u | 0x8000u | 0x10000u | 0x20000u | 0x40000u | 0x80000u)   /* v1.27.0: 0x80000 GPU_FW (Viola WGPs / SMU block) */   /* v1.24.0: 0x40000 own LED mix (Led\Mix) */   /* v1.23.0: 0x20000 LED colour + brightness */   /* v1.22.0: 0x10000 CPU clock bridge */   /* v1.21.0: 0x8000 CpbDis cleared at start */   /* v1.18.0: 0x4000 hotplug FLAVA3+VERDE, on by default */   /* v1.17.0: 0x2000 PS5 Linux fan curve in the driver */   /* v1.16.0: 0x1000 warm restart left to the firmware */   /* v1.15.0: 0x400 op 21 boost window ceiling, 0x800 BAPM op 3 GFX CAC scale */   /* v1.14.0: 0x200 OC ops 7..20 */   /* v1.13: 0x100 hotplug pick + program */
 #define IOCTL_PS5PWR_HP_PICK CTL_CODE(0x8002, 0x90D, METHOD_BUFFERED, FILE_READ_ACCESS)      /* v1.13 = 0x80026434 */
 #define IOCTL_PS5PWR_HP_PROGRAM CTL_CODE(0x8002, 0x90E, METHOD_BUFFERED, FILE_WRITE_ACCESS)  /* v1.13 = 0x8002a438 */
+#define IOCTL_PS5PWR_HP_PROGRAM_TIMING CTL_CODE(0x8002, 0x911, METHOD_BUFFERED, FILE_WRITE_ACCESS)  /* v1.28 = 0x8002a444 */
+typedef struct { ULONG size, clock_khz; USHORT h, hs, he, ht, v, vs, ve, vt; UCHAR hpos, vpos, reserved[2]; } PS5PWR_HP_TIMING_IN;
+C_ASSERT(sizeof(PS5PWR_HP_TIMING_IN) == 28);
 #define IOCTL_PS5PWR_GPU_FW CTL_CODE(0x8002, 0x910, METHOD_BUFFERED, FILE_READ_ACCESS)   /* v1.27.0 = 0x80026440: GPU driver -> {size, viola_fw, gpu_id} -> {result, before, after, state} */
 typedef struct { ULONG size, viola_fw, gpu_id; } PS5PWR_GPU_FW_IN;
 typedef struct { LONG result; ULONG before, after, state; } PS5PWR_GPU_FW_OUT;   /* state 0 not a Pro, 1 Pro + Viola (WGPs), 2 Pro without Viola (SMU blocked) */
@@ -1959,6 +1968,28 @@ static NTSTATUS dispatch_ctl(PDEVICE_OBJECT d, PIRP irp)
         o->result = r; o->count = n; o->last_stage = r ? e->hp.last_stage : 0; o->mode_id = id;
         for (unsigned i = 0; i < n && i < PS5_HP_MAX_STAGES; i++) { o->stages[i] = st[i]; o->results[i] = res[i]; }
         log_event(e->self, 0x13, r, (LONG)id);
+        return complete(irp, STATUS_SUCCESS, sizeof(*o));
+    }
+    if (code == IOCTL_PS5PWR_HP_PROGRAM_TIMING) {   /* v1.28: program the bridge for any timing (generic modes) */
+        PS5PWR_HP_PROGRAM_OUT *o; PS5PWR_HP_TIMING_IN in; struct ps5_timing tm; struct ps5_icc_io io;
+        unsigned st[PS5_HP_MAX_STAGES], n = 0; int res[PS5_HP_MAX_STAGES], r;
+        if (!e || !e->started || !e->mbox || e->hp_state != HP_ARMED || e->hp_stop) return complete(irp, STATUS_DEVICE_NOT_READY, 0);
+        if (s->Parameters.DeviceIoControl.InputBufferLength < sizeof(in) ||
+            s->Parameters.DeviceIoControl.OutputBufferLength < sizeof(PS5PWR_HP_PROGRAM_OUT)) return complete(irp, STATUS_BUFFER_TOO_SMALL, 0);
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL) return complete(irp, STATUS_INVALID_DEVICE_STATE, 0);
+        RtlCopyMemory(&in, irp->AssociatedIrp.SystemBuffer, sizeof(in));
+        if (in.size != sizeof(in) || in.hpos > 1 || in.vpos > 1) return complete(irp, STATUS_INVALID_PARAMETER, 0);
+        tm.clock_khz = in.clock_khz; tm.h = in.h; tm.hs = in.hs; tm.he = in.he; tm.ht = in.ht;
+        tm.v = in.v; tm.vs = in.vs; tm.ve = in.ve; tm.vt = in.vt; tm.hpos = in.hpos; tm.vpos = in.vpos;
+        o = irp->AssociatedIrp.SystemBuffer;
+        KeWaitForSingleObject(&e->hp_seq, Executive, KernelMode, FALSE, NULL);
+        icc_io(e, &io, 12000); io.relax = icc_relax_yield;
+        r = ps5_hp_program_timing(&e->hp, &io, &g_hp_packet, &tm, hp_gate, e, st, res, &n);
+        KeSetEvent(&e->hp_seq, IO_NO_INCREMENT, FALSE);
+        RtlZeroMemory(o, sizeof(*o));
+        o->result = r; o->count = n; o->last_stage = r ? e->hp.last_stage : 0; o->mode_id = 0xffffffffu;
+        for (unsigned i = 0; i < n && i < PS5_HP_MAX_STAGES; i++) { o->stages[i] = st[i]; o->results[i] = res[i]; }
+        log_event(e->self, 0x13, r, (LONG)tm.clock_khz);
         return complete(irp, STATUS_SUCCESS, sizeof(*o));
     }
     if (code == IOCTL_PS5PWR_VERSION) {   /* v1.12.1: the LOADED driver's version, also before the device started */

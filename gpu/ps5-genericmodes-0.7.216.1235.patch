@@ -1,0 +1,789 @@
+# PSWloader GPU driver 0.7.216.1235: generic display modes. Windows Settings lists every timing the monitor offers that the
+# HDMI bridge (rules of PS5 Linux isHdmiModeValid, ps5_edid_candidates) and the DCN pipe allow; the pipe replay of such a
+# timing is computed at list time with the DML (ps5hp/dcn201-generic.c: the register set PS5 Linux programs, host test
+# test_dcn201_generic.c reproduces every compiled replay bit for bit) and the bridge is programmed from the timing through
+# ps5pwr 1.28+ (IOCTL 0x8002a444, caps 0x100000). Compiled modes keep their proven path. Preferred = the panel's native
+# resolution at its highest refresh. PlanSplit also returns the unrounded register values (DRAM watermark cycles, dentist
+# DIDs). Build: compile ps5hp/dcn201-generic.c with the shim include paths. Against 0.7.216.1234.
+--- a/driver/kmd/bc250kmd.h
++++ b/driver/kmd/bc250kmd.h
+@@ -804,8 +804,9 @@
+ BOOLEAN Ps5HpBlackPending(void);
+ // 0.7.216.1230 (real modes): the timings Windows may pick in Settings - the running mode first, then every mode with a replay
+ // that the monitor's EDID offers. Count 1 (only the running mode) when the feature is off or nothing else fits.
+-#define PS5_REAL_MODE_MAX 8
+-typedef struct { ULONG Id, Width, Height, Pitch; D3DKMDT_VIDEO_SIGNAL_INFO Signal; } PS5_REAL_MODE;
++#define PS5_REAL_MODE_MAX 24   // 0.7.216.1235: + the generic modes of the EDID
++typedef struct { ULONG Id, Width, Height, Pitch; D3DKMDT_VIDEO_SIGNAL_INFO Signal; BOOLEAN Preferred; } PS5_REAL_MODE;
++BOOLEAN Ps5HpModeTiming(ULONG Id, ULONG* ClockKhz, USHORT* H, USHORT* V);   // 0.7.216.1235: the timing of a real-mode id
+ ULONG Ps5RealModes(_In_ const BC250_DEVICE* Device, _Out_writes_(PS5_REAL_MODE_MAX) PS5_REAL_MODE* Out);
+ BOOLEAN Ps5HpRealModesOn(void);                       // wddm.c: waiter thread runs with EnableHotplugModeSet bit 4
+ NTSTATUS Ps5HpRequestMode(ULONG ModeId);              // wddm.c: queue a mode change for the waiter thread (any IRQL <= DISPATCH)
+--- a/driver/kmd/display.c
++++ b/driver/kmd/display.c
+@@ -1317,7 +1317,7 @@
+                 if (!NT_SUCCESS(status)) break;
+                 mode->VideoSignalInfo = real[k].Signal;
+                 mode->WireFormatAndPreference.Value = 0;
+-                mode->WireFormatAndPreference.Preference = k == 0 ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
++                mode->WireFormatAndPreference.Preference = real[k].Preferred ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;   /* 0.7.216.1235 */
+                 mode->WireFormatAndPreference.Rgb = D3DKMDT_BITS_PER_COMPONENT_08;
+                 status = set->pfnAddMode(hSet, mode);
+                 if (!NT_SUCCESS(status)) {
+@@ -2346,7 +2346,7 @@
+                 mode->ColorCoeffDynamicRanges.ThirdChannel = 8;
+                 mode->ColorCoeffDynamicRanges.FourthChannel = 8;
+                 mode->Origin = D3DKMDT_MCO_DRIVER;
+-                mode->Preference = k ? D3DKMDT_MP_NOTPREFERRED : D3DKMDT_MP_PREFERRED;
++                mode->Preference = real[k].Preferred ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;   /* 0.7.216.1235 */
+                 status = Recommend->pMonitorSourceModeSetInterface->pfnAddMode(Recommend->hMonitorSourceModeSet, mode);
+                 if (!NT_SUCCESS(status)) {
+                     Recommend->pMonitorSourceModeSetInterface->pfnReleaseModeInfo(Recommend->hMonitorSourceModeSet, mode);
+--- a/driver/kmd/display_inherited_vidpn.h
++++ b/driver/kmd/display_inherited_vidpn.h
+@@ -95,8 +95,8 @@
+         reason = "real-mode";
+         {   /* synchronous, like a mode set on any GPU: dxgkrnl sets the new primary only after this returns (a mode change on
+              * the waiter thread raced its visibility/primary calls and Windows gave the change up). PASSIVE, no replug. */
+-            const struct ps5_timing* t = &ps5_display_modes[realId].t;
+-            status = Ps5HpModeChange(Device, realId, t->clock_khz, t->h, t->v);
++            ULONG clockKhz = 0; USHORT h = 0, v = 0;           /* 0.7.216.1235: compiled or generic mode */
++            status = Ps5HpModeTiming(realId, &clockKhz, &h, &v) ? Ps5HpModeChange(Device, realId, clockKhz, h, v) : STATUS_NOT_SUPPORTED;
+             GuardLog("ps5 realmode: commit %ldx%ld -> mode %lu: 0x%08X", source.Format.Graphics.PrimSurfSize.cx,
+                      source.Format.Graphics.PrimSurfSize.cy, realId, (ULONG)status);
+             if (!NT_SUCCESS(status)) { status = STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED; goto done; }
+--- a/driver/kmd/ps5hp/dcn201-generic.c
++++ b/driver/kmd/ps5hp/dcn201-generic.c
+@@ -0,0 +1,116 @@
++/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++ * DCN201 pipe replay for any timing (see dcn201-generic.h). The formulas follow what PS5 Linux (amdgpu DC, dcn20/dcn201)
++ * programs for one MPC-split plane; the mode-independent rows come from a hardware-proven replay. */
++#include "dcn201-generic.h"
++#include "dcn201-pipe-replay-ugreen1440p60.h"
++#include "../../shim/bc250_dml201.h"
++
++/* register offsets (BAR5 bytes) of the mode-dependent rows, as in the compiled replays */
++#define G_WM_A 0xe734u
++#define G_WM_B 0xe748u
++#define G_WM_C 0xe75cu
++#define G_WM_D 0xe770u
++#define G_MPC_OUT0_MUX 0x12114u
++struct gpipe {   /* per pipe: HUBP viewport, HUBPREQ requestor, DSCL */
++    uint32_t vp_pri_dim, vp_pri_dim_c, vp_sec_dim, vp_sec_dim_c, vp_pri_start, vp_pri_start_c, vp_sec_start, vp_sec_start_c;
++    uint32_t pitch, blank0, blank1, dst_dim, dst_after, prefetch, prefetch_c, vbl0, vbl1, vbl2, vbl3, vbl4, nom4, nom5,
++             line_pre, line, ref_freq, qos_wm, global_ttu, surf0_ttu0, surf0_ttu1;
++    uint32_t lb_ctrl, mpc_size, recout_size, recout_start;
++};
++static const struct gpipe gpipes[2] = {
++    { 0xeaa8, 0xeab0, 0xeab8, 0xeac0, 0xeaa4, 0xeaac, 0xeab4, 0xeabc,
++      0xeb1c, 0xec18, 0xec1c, 0xec20, 0xec24, 0xec28, 0xec2c, 0xec30, 0xec34, 0xec38, 0xec3c, 0xec40, 0xec60, 0xec64,
++      0xec70, 0xec74, 0xec7c, 0xebb4, 0xebb8, 0xebbc, 0xebc0,
++      0x10718, 0x10710, 0x1070c, 0x10708 },
++    { 0xf4f8, 0xf500, 0xf508, 0xf510, 0xf4f4, 0xf4fc, 0xf504, 0xf50c,
++      0xf56c, 0xf668, 0xf66c, 0xf670, 0xf674, 0xf678, 0xf67c, 0xf680, 0xf684, 0xf688, 0xf68c, 0xf690, 0xf6b0, 0xf6b4,
++      0xf6c0, 0xf6c4, 0xf6cc, 0xf604, 0xf608, 0xf60c, 0xf610,
++      0x1181c, 0x11814, 0x11810, 0x1180c },
++};
++
++static void set_row(struct ps5_dcn201_generic_mode *o, uint32_t off, uint32_t value)
++{
++    for (unsigned i = 0; i < o->replay.count; i++)
++        if (o->rows[i].offset == off) { o->rows[i].value = value; return; }
++}
++
++/* dscl2_calc_lb_num_partitions, LB_MEMORY_CONFIG_1 (970 entries), 6 pixels per entry, at most 64 */
++static uint32_t lb_partitions(uint32_t width)
++{
++    uint32_t n = 970u / (((width ? width : 1u) + 5u) / 6u);
++    return n > 64u ? 64u : n;
++}
++
++int ps5_dcn201_generic_build(const struct ps5_timing *t, void *workspace, unsigned long long bytes,
++                             struct ps5_dcn201_generic_mode *out)
++{
++    const struct ps5_dcn201_mode_replay *base = &ps5_dcn201_replay_ugreen1440p60;
++    BC250_DML201_INPUT in;
++    BC250_DML201_PLAN plan[2];
++    unsigned vp[2], rec[2], i;
++    uint32_t half, pitch;
++    if (!t || !out || !workspace || base->count > PS5_DCN201_GENERIC_ROWS) return -1;
++    if ((t->h & 1u) || t->h < 2u || t->v == 0 || t->ht <= t->h || t->vt <= t->v || t->hs <= t->h || t->he <= t->hs ||
++        t->ht <= t->he || t->vs <= t->v || t->ve <= t->vs || t->vt <= t->ve) return -2;   /* the split needs an even width */
++    pitch = (t->h + 63u) / 64u * 64u;                  /* linear 32 bpp: 256-byte aligned pitch (DML PitchSupport) */
++    if ((unsigned long long)pitch * 4ull * t->v > PS5_SCANOUT_BYTES) return -3;
++    half = t->h / 2u;
++    for (i = 0; i < sizeof(in); i++) ((unsigned char *)&in)[i] = 0;
++    in.HActive = t->h; in.HTotal = t->ht; in.HFrontPorch = t->hs - t->h; in.HSyncWidth = t->he - t->hs;
++    in.VActive = t->v; in.VTotal = t->vt; in.VFrontPorch = t->vs - t->v; in.VSyncWidth = t->ve - t->vs;
++    in.PixelClockKhz = t->clock_khz; in.PitchPixels = pitch; in.Output = BC250_DML201_DP; in.DpLanes = 4;
++    in.CursorWidth = 256; in.AudioSampleRateKhz = 48; in.DchubRefClockKhz = 50000; in.DentistVcoKhz = 3000000;
++    vp[0] = vp[1] = rec[0] = rec[1] = half;
++    if (Bc250Dml201PlanSplit(&in, vp, rec, workspace, (size_t)bytes, plan) != BC250_DML201_OK || !plan[0].Valid) return -4;
++
++    for (i = 0; i < base->count; i++) out->rows[i] = base->rows[i];
++    out->replay = *base;
++    out->replay.rows = out->rows;
++    out->replay.width = t->h; out->replay.height = t->v; out->replay.pitch_pixels = pitch;
++    out->replay.sync[0] = plan[0].VStartup; out->replay.sync[1] = plan[0].VUpdateOffset;
++    out->replay.sync[2] = plan[0].VUpdateWidth; out->replay.sync[3] = plan[0].VReady;
++    out->replay.vtg_fp2 = 0;
++    out->replay.dentist = plan[0].DppClkDid << 24 | 0x19u << 16 | plan[0].DispClkDid << 8 | plan[0].DispClkDid;
++
++    {   /* PS5 Linux: both pipes carry the DLG/TTU of pipe 0 (symmetric split) */
++        const display_dlg_regs_st *g = &plan[0].Dlg;
++        const display_ttu_regs_st *u = &plan[0].Ttu;
++        for (unsigned k = 0; k < 2; k++) {
++            const struct gpipe *p = &gpipes[k];
++            uint32_t x0 = k ? half : 0u, vpd = (uint32_t)t->v << 16 | half, lb = lb_partitions(half);
++            set_row(out, p->vp_pri_dim, vpd); set_row(out, p->vp_pri_dim_c, vpd);
++            set_row(out, p->vp_sec_dim, vpd); set_row(out, p->vp_sec_dim_c, vpd);
++            set_row(out, p->vp_pri_start, x0); set_row(out, p->vp_pri_start_c, x0);
++            set_row(out, p->vp_sec_start, x0); set_row(out, p->vp_sec_start_c, x0);
++            set_row(out, p->pitch, pitch - 1u);
++            set_row(out, p->blank0, (uint32_t)g->dlg_vblank_end << 16 | g->refcyc_h_blank_end);
++            set_row(out, p->blank1, g->min_dst_y_next_start);
++            set_row(out, p->dst_dim, g->refcyc_per_htotal);
++            set_row(out, p->dst_after, (uint32_t)g->dst_y_after_scaler << 16 | g->refcyc_x_after_scaler);
++            set_row(out, p->prefetch, (uint32_t)g->dst_y_prefetch << 24 | g->vratio_prefetch);
++            set_row(out, p->prefetch_c, g->vratio_prefetch_c);
++            set_row(out, p->vbl0, (uint32_t)g->dst_y_per_row_vblank << 8 | g->dst_y_per_vm_vblank);
++            set_row(out, p->vbl1, g->refcyc_per_pte_group_vblank_l);
++            set_row(out, p->vbl2, g->refcyc_per_pte_group_vblank_c);
++            set_row(out, p->vbl3, g->refcyc_per_meta_chunk_vblank_l);
++            set_row(out, p->vbl4, g->refcyc_per_meta_chunk_vblank_c);
++            set_row(out, p->nom4, g->dst_y_per_meta_row_nom_l);
++            set_row(out, p->nom5, g->refcyc_per_meta_chunk_nom_l);
++            set_row(out, p->line_pre, (uint32_t)g->refcyc_per_line_delivery_pre_c << 16 | g->refcyc_per_line_delivery_pre_l);
++            set_row(out, p->line, (uint32_t)g->refcyc_per_line_delivery_c << 16 | g->refcyc_per_line_delivery_l);
++            set_row(out, p->ref_freq, g->ref_freq_to_pix_freq);
++            set_row(out, p->qos_wm, (uint32_t)u->qos_level_high_wm << 16 | u->qos_level_low_wm);
++            set_row(out, p->global_ttu, (uint32_t)u->qos_level_flip << 28 | u->min_ttu_vblank);
++            set_row(out, p->surf0_ttu0, (uint32_t)u->qos_ramp_disable_l << 28 | (uint32_t)u->qos_level_fixed_l << 24 | u->refcyc_per_req_delivery_l);
++            set_row(out, p->surf0_ttu1, u->refcyc_per_req_delivery_pre_l);
++            set_row(out, p->lb_ctrl, lb << 24 | lb << 16 | 0x3fu << 8 | 1u);
++            set_row(out, p->mpc_size, (uint32_t)t->v << 16 | t->h);
++            set_row(out, p->recout_size, (uint32_t)t->v << 16 | half);
++            set_row(out, p->recout_start, x0);
++        }
++    }
++    set_row(out, G_MPC_OUT0_MUX, (uint32_t)(t->ht - t->h) << 20 | 0x4u << 16);
++    set_row(out, G_WM_A, plan[0].WmDramRefCycles[0]); set_row(out, G_WM_B, plan[0].WmDramRefCycles[1]);
++    set_row(out, G_WM_C, plan[0].WmDramRefCycles[2]); set_row(out, G_WM_D, plan[0].WmDramRefCycles[3]);
++    return 0;
++}
+--- a/driver/kmd/ps5hp/dcn201-generic.h
++++ b/driver/kmd/ps5hp/dcn201-generic.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++ * DCN201 pipe replay for ANY progressive timing, computed at runtime - the register set PS5 Linux programs for one
++ * display (one 4:4:4 RGB8 linear plane, MPC split over pipes 0 and 3, DP SST to the HDMI bridge, DCHUB refclk 50 MHz,
++ * dentist VCO 3 GHz). The DML part (RQ/DLG/TTU, VSTARTUP/VUPDATE/VREADY, DISPCLK/DPPCLK, DRAM watermarks) comes from
++ * Bc250Dml201PlanSplit, the rest is closed-form (viewport/recout/MPC sizes, LB partitions, MPC_OUT flow control).
++ * Rows that do not depend on the mode are those of a hardware-proven replay. Host test: test_dcn201_generic.c
++ * reproduces every compiled replay bit for bit. */
++#ifndef PS5_DCN201_GENERIC_H
++#define PS5_DCN201_GENERIC_H
++#include "dcn201-mode-replay.h"
++#include "ps5-display-mode.h"
++#define PS5_DCN201_GENERIC_ROWS 400u
++#define PS5_SCANOUT_BYTES 0x2000000ull   /* surface at 0x46C000000 up to the firmware tail at 0x46E000000 */
++struct ps5_dcn201_generic_mode {
++    struct ps5_dcn201_mode_replay replay;                 /* rows point into Rows below; usable wherever a compiled replay is */
++    struct ps5_dcn201_replay rows[PS5_DCN201_GENERIC_ROWS];
++};
++/* t: the timing (h/v active, sync, totals, pixel clock); workspace: Bc250Dml201WorkspaceSize() bytes, 8-byte aligned.
++ * The caller owns the floating-point state (KeSaveExtendedProcessorState in the kernel). 0 = built; negative = the
++ * timing is not possible on this pipe (odd width, DML refusal, pitch/surface too large). */
++int ps5_dcn201_generic_build(const struct ps5_timing *t, void *workspace, unsigned long long bytes,
++                             struct ps5_dcn201_generic_mode *out);
++#endif
+--- a/driver/kmd/ps5hp/ps5-display-mode.c
++++ b/driver/kmd/ps5hp/ps5-display-mode.c
+@@ -359,3 +359,112 @@
+     o->m7078[0] = mt.r7078[0]; o->m7078[1] = mt.r7078[1];
+     return 0;
+ }
++
++/* ---- any timing (see ps5-display-mode.h) ------------------------------------------------- */
++static const struct { uint8_t vic; uint16_t h, v, ht, vt; uint32_t khz; } ps5_cea[] = {   /* CTA-861 progressive timings */
++    {1, 640, 480, 800, 525, 25175},     {2, 720, 480, 858, 525, 27000},      {4, 1280, 720, 1650, 750, 74250},
++    {16, 1920, 1080, 2200, 1125, 148500}, {17, 720, 576, 864, 625, 27000},   {19, 1280, 720, 1980, 750, 74250},
++    {31, 1920, 1080, 2640, 1125, 148500}, {32, 1920, 1080, 2750, 1125, 74250}, {33, 1920, 1080, 2640, 1125, 74250},
++    {34, 1920, 1080, 2200, 1125, 74250},  {60, 1280, 720, 3300, 750, 59400}, {61, 1280, 720, 3960, 750, 74250},
++    {62, 1280, 720, 3300, 750, 74250},    {63, 1920, 1080, 2200, 1125, 297000}, {64, 1920, 1080, 2640, 1125, 297000},
++    {93, 3840, 2160, 5500, 2250, 297000}, {94, 3840, 2160, 5280, 2250, 297000}, {95, 3840, 2160, 4400, 2250, 297000},
++    {96, 3840, 2160, 5280, 2250, 594000}, {97, 3840, 2160, 4400, 2250, 594000},
++};
++uint8_t ps5_cea_vic_of(const struct ps5_timing *t) {
++    if (!t) return 0;
++    for (unsigned i = 0; i < sizeof(ps5_cea) / sizeof(ps5_cea[0]); i++) {
++        uint32_t k = ps5_cea[i].khz, d = t->clock_khz > k ? t->clock_khz - k : k - t->clock_khz;
++        if (t->h == ps5_cea[i].h && t->v == ps5_cea[i].v && t->ht == ps5_cea[i].ht && t->vt == ps5_cea[i].vt &&
++            d * 500u <= k) return ps5_cea[i].vic;       /* within 0.2 %: the 1000/1001 rates count as the same VIC */
++    }
++    return 0;
++}
++
++static int stock_recipe(const struct ps5_timing *t) {
++    uint8_t vic = ps5_cea_vic_of(t);
++    return vic == 16 || vic == 63 || vic == 97 || stock_1440(t);
++}
++
++void ps5_drive_timing(const struct ps5_timing *t, struct ps5_timing *d) {
++    *d = *t;
++    if (!stock_recipe(t)) { d->hpos = 1; d->vpos = 0; }
++}
++
++int ps5_flava3_modex_for_timing(const struct ps5_timing *t, struct ps5_flava3_mode_x *o) {
++    struct flava3_manual mt;
++    uint8_t vic;
++    if (!t || !o) return -1;
++    for (unsigned i = 0; i < sizeof(*o); i++) ((uint8_t *)o)[i] = 0;
++    vic = ps5_cea_vic_of(t);
++    o->m.high_tmds = t->clock_khz > 340000u;
++    if (vic == 16 || vic == 63) { o->m.reg7227[0] = vic; o->m.reg7070[0] = vic; o->m.reg7070[1] = vic; return 0; }
++    if (vic == 97) { o->m.reg7227[0] = 0x06; o->m.vic97_mask = 1; return 0; }
++    if (stock_1440(t)) { o->m.reg7227[0] = 0x04; o->m.reg7070[5] = 0xfb; return 0; }
++    if (vic) return -1;                                 /* PS5 Linux drives no other CEA timing (isHdmiModeValid) */
++    if (flava3_manual_build(t->h, t->hs, t->he, t->ht, t->v, t->vs, t->ve, t->vt, t->clock_khz, 1, 0, &mt)) return -1;
++    if (t->clock_khz <= 297000u) {                      /* isManualMode: setManualTimingFlava3 in stage 2 */
++        o->m.reg7227[0] = 0x05;
++        o->manual = 1;
++        for (unsigned i = 0; i < 8; i++) o->m7042[i] = mt.r7042[i];
++        for (unsigned i = 0; i < 11; i++) o->m7063[i] = mt.r7063[i];
++        o->m7078[0] = mt.r7078[0]; o->m7078[1] = mt.r7078[1];
++        return 0;
++    }
++    /* above 297 MHz: the 1440-line geometry profile (hstart 110, 1440 lines), stage 14 */
++    if (mt.r7042[0] != 0x6e || mt.r7042[1] != 0x00 || mt.r7042[6] != 0x9f || mt.r7042[7] != 0x05) return -1;
++    o->m.reg7227[0] = 0x05; o->m.reg7070[5] = 0xfb;
++    o->m.uw_geometry = 1;
++    o->m.uw_vstart[0] = mt.r7042[2]; o->m.uw_vstart[1] = mt.r7042[3];
++    o->m.uw_vtotal[0] = (uint8_t)t->vt; o->m.uw_vtotal[1] = (uint8_t)(t->vt >> 8);
++    for (unsigned i = 0; i < 11; i++) o->m.uw_counters[i] = mt.r7063[i];
++    o->m.uw_counters[11] = (uint8_t)t->vt; o->m.uw_counters[12] = (uint8_t)(t->vt >> 8);
++    o->m.uw_width[0] = mt.r7042[4]; o->m.uw_width[1] = mt.r7042[5];
++    return 0;
++}
++
++static int sink_allows(const struct ps5_edid_info *e, uint32_t khz) {   /* the TMDS rule of ps5_display_offered */
++    uint32_t limit = e->hdmi_vsdb && e->max_tmds_khz ? e->max_tmds_khz : 165000u;
++    if (e->hf_vsdb && e->hf_max_tmds_khz > limit) limit = e->hf_max_tmds_khz;
++    return khz <= limit && (khz <= 340000u || (e->hf_vsdb && e->scdc));
++}
++
++unsigned ps5_edid_candidates(const struct ps5_edid_info *e, struct ps5_mode_candidate *out, unsigned max) {
++    struct ps5_timing src[PS5_EDID_INFO_MAX_DTD + 3];
++    unsigned ns = 0, n = 0, best = 0;
++    if (!e || !e->valid || !out) return 0;
++    for (unsigned i = 0; i < e->dtd_count && ns < PS5_EDID_INFO_MAX_DTD; i++) src[ns++] = e->dtd[i];
++    for (unsigned i = 0; i < e->vic_count; i++) {      /* the stock VICs the sink lists, with their CTA timing */
++        enum ps5_mode_id id = e->vic[i] == 16 ? PS5_MODE_1080P60 : e->vic[i] == 63 ? PS5_MODE_1080P120 :
++                              e->vic[i] == 97 ? PS5_MODE_2160P60 : PS5_MODE_COUNT;
++        if (id != PS5_MODE_COUNT && ns < sizeof(src) / sizeof(src[0])) src[ns++] = ps5_display_modes[id].t;
++    }
++    for (unsigned i = 0; i < ns && n < max; i++) {
++        struct ps5_timing d; struct ps5_flava3_mode_x fx; int dup = 0;
++        const struct ps5_timing *t = &src[i];
++        if ((t->h & 1u) || t->clock_khz == 0 || t->clock_khz >= 600000u || t->ht > 0x8000u || t->vt > 0x8000u) continue;
++        if ((unsigned long long)((t->h + 63u) / 64u * 64u) * 4ull * t->v > 0x2000000ull) continue;
++        if (!sink_allows(e, t->clock_khz) || ps5_flava3_modex_for_timing(t, &fx)) continue;
++        ps5_drive_timing(t, &d);
++        for (unsigned k = 0; k < n && !dup; k++) dup = same_timing(&out[k].t, &d) && out[k].t.hpos == d.hpos && out[k].t.vpos == d.vpos;
++        if (dup) continue;
++        out[n].t = d; out[n].vic = ps5_cea_vic_of(t); out[n].preferred = 0;
++        out[n].refresh_hz = (uint16_t)(((unsigned long long)t->clock_khz * 1000ull + (unsigned long long)t->ht * t->vt / 2u) /
++                                       ((unsigned long long)t->ht * t->vt));
++        n++;
++    }
++    /* the panel's native resolution (the base block's first DTD) at its highest refresh - a larger mode the monitor
++     * also accepts (e.g. 3840x2160 on a 3440x1440 panel) would only be scaled down by it; without a native candidate
++     * the largest area at its highest refresh */
++    int native = -1;
++    for (unsigned k = 0; k < n; k++)
++        if (e->has_preferred && out[k].t.h == e->dtd[0].h && out[k].t.v == e->dtd[0].v &&
++            (native < 0 || out[k].refresh_hz > out[native].refresh_hz)) native = (int)k;
++    if (native >= 0) best = (unsigned)native;
++    else for (unsigned k = 1; k < n; k++) {
++        uint32_t ak = (uint32_t)out[k].t.h * out[k].t.v, ab = (uint32_t)out[best].t.h * out[best].t.v;
++        if (ak > ab || (ak == ab && out[k].refresh_hz > out[best].refresh_hz)) best = k;
++    }
++    if (n) out[best].preferred = 1;
++    return n;
++}
++
+--- a/driver/kmd/ps5hp/ps5-display-mode.h
++++ b/driver/kmd/ps5hp/ps5-display-mode.h
+@@ -137,4 +137,19 @@
+ int ps5_flava3_mode_for(enum ps5_mode_id id, struct ps5_flava3_mode *out);
+ /* r5.13: base mode plus the manual-timing extension; manual=0 for every recipe except PS5_BRIDGE_MANUAL. */
+ int ps5_flava3_modex_for(enum ps5_mode_id id, struct ps5_flava3_mode_x *out);
++
++/* ---- any timing (generic modes, GPU driver 0.7.216.1235+, ps5pwr 1.28+) ------------------------------------------
++ * The rules of PS5 Linux isHdmiModeValid: the bridge's stock setups (VIC 16 / 63 / 97, 2560x1440 at 241.5/241.7 MHz),
++ * the manual timing for every other non-CEA timing up to 297 MHz, and above that the 1440-line geometry path
++ * (0x7227 = 5 + stage-14 geometry, as 2560x1440@120 and 3440x1440@60/100). Other CEA timings are not driven. */
++uint8_t ps5_cea_vic_of(const struct ps5_timing *t);                 /* 0 = not a CEA timing PS5 Linux knows */
++/* the timing the pipe and the bridge drive for t: the manual and geometry recipes take +H/-V (isManualTiming) */
++void ps5_drive_timing(const struct ps5_timing *t, struct ps5_timing *drive);
++int ps5_flava3_modex_for_timing(const struct ps5_timing *t, struct ps5_flava3_mode_x *out);   /* 0 = the bridge can drive t */
++struct ps5_mode_candidate { struct ps5_timing t; uint16_t refresh_hz; uint8_t vic, preferred; };
++/* Every timing the monitor offers (its DTDs and the stock VICs it lists) that the bridge, the sink's TMDS limit and the
++ * DCN pipe (even width, pixel clock < 600 MHz, 32 MiB scanout) allow; duplicates removed. The DML check stays with the
++ * caller (floating point). preferred = 1 on the panel's native resolution at its highest refresh (without one: the
++ * largest area at its highest refresh). Returns the count (<= max). */
++unsigned ps5_edid_candidates(const struct ps5_edid_info *edid, struct ps5_mode_candidate *out, unsigned max);
+ #endif
+--- a/driver/kmd/ps5hp/test_dcn201_generic.c
++++ b/driver/kmd/ps5hp/test_dcn201_generic.c
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++ * Host test: ps5_dcn201_generic_build must reproduce every compiled (PS5 Linux captured or generic-dcn generated,
++ * hardware-proven) replay bit for bit - rows, global sync, dentist, pitch.
++ * Build: gcc -O1 -w -I../../shim -I../../shim/dml201 -I. test_dcn201_generic.c ps5-display-mode.c -lm -o t && ./t */
++#include "bc250_dml201.c"
++#include "dcn201-generic.c"
++#include "dcn201-pipe-replay-3440p60.h"
++#include "dcn201-pipe-replay-3440p100.h"
++#include "dcn201-pipe-replay-2560x1440p120.h"
++#include "dcn201-pipe-replay-720p144.h"
++#include <stdio.h>
++#include <stdlib.h>
++static int check(const char *name, enum ps5_mode_id id, const struct ps5_dcn201_mode_replay *want, void *ws, size_t bytes)
++{
++    static struct ps5_dcn201_generic_mode g;
++    int rc = ps5_dcn201_generic_build(&ps5_display_modes[id].t, ws, bytes, &g), bad = 0;
++    if (rc) { printf("FAIL %s: build %d\n", name, rc); return 1; }
++    if (g.replay.count != want->count) { printf("FAIL %s: count %u != %u\n", name, g.replay.count, want->count); return 1; }
++    for (unsigned i = 0; i < want->count; i++)
++        if (g.rows[i].offset != want->rows[i].offset || g.rows[i].value != want->rows[i].value) {
++            if (bad < 12) printf("  %s row %u off %05x: generic %08x replay %08x\n", name, i, want->rows[i].offset, g.rows[i].value, want->rows[i].value);
++            bad++; }
++    for (unsigned i = 0; i < 4; i++) if (g.replay.sync[i] != want->sync[i]) { printf("  %s sync[%u] %u != %u\n", name, i, g.replay.sync[i], want->sync[i]); bad++; }
++    if (g.replay.dentist != want->dentist) { printf("  %s dentist %08x != %08x\n", name, g.replay.dentist, want->dentist); bad++; }
++    if (g.replay.pitch_pixels != want->pitch_pixels || g.replay.vtg_fp2 != want->vtg_fp2) { printf("  %s pitch %u/%u fp2 %u/%u\n", name, g.replay.pitch_pixels, want->pitch_pixels, g.replay.vtg_fp2, want->vtg_fp2); bad++; }
++    printf("%s %s: %u rows, %d differences\n", bad ? "FAIL" : "OK  ", name, want->count, bad);
++    return bad != 0;
++}
++int main(void)
++{
++    size_t bytes = Bc250Dml201WorkspaceSize();
++    void *ws = aligned_alloc(64, (bytes + 63) / 64 * 64);
++    int f = 0;
++    f += check("ugreen1440p60", PS5_MODE_UGREEN1440P60, &ps5_dcn201_replay_ugreen1440p60, ws, bytes);
++    f += check("2560x1440p120", PS5_MODE_2560P120, &ps5_dcn201_replay_2560x1440p120, ws, bytes);
++    f += check("3440p60", PS5_MODE_3440P60, &ps5_dcn201_replay_3440p60, ws, bytes);
++    f += check("3440p100", PS5_MODE_3440P100, &ps5_dcn201_replay_3440p100, ws, bytes);
++    f += check("720p144", PS5_MODE_720P144, &ps5_dcn201_replay_720p144, ws, bytes);
++    printf("%s\n", f ? "GENERIC REPLAY TEST FAILED" : "GENERIC REPLAY TEST PASSED");
++    return f != 0;
++}
+--- a/driver/kmd/ps5_hpmode.c
++++ b/driver/kmd/ps5_hpmode.c
+@@ -26,6 +26,7 @@
+ #include "bc250kmd.h"
+ #include "dcn_2_0_1_sh_mask.h"
+ #include "dcn_translate.h"
++#include <ntstrsafe.h>
+ #if defined(BC250_PS5) && defined(BC250_PS5_STAGE) && BC250_PS5_STAGE >= 5
+ #include "ps5hp/dcn201-dispclk.h"
+ #include "ps5hp/dcn201-stream.h"
+@@ -36,10 +37,31 @@
+ #include "ps5hp/dcn201-pipe-replay-ugreen1440p60.h"
+ #include "ps5hp/dcn201-pipe-replay-2560x1440p120.h"
+ #include "ps5hp/dcn201-pipe-replay-720p144.h"
++#include "ps5hp/dcn201-generic.h"
++#include "../shim/bc250_dml201.h"
+ 
+ #define PS5PWR_IOCTL_HP_PROGRAM 0x8002a438u
++#define PS5PWR_IOCTL_HP_PROGRAM_TIMING 0x8002a444u   // ps5pwr 1.28+ (caps 0x100000): the bridge for any timing
++#define PS5PWR_IOCTL_VERSION 0x80026428u
+ typedef struct { LONG Result; ULONG Count, LastStage, ModeId; ULONG Stages[16]; LONG Results[16]; } PS5_HP_PROGRAM_OUT;
+ C_ASSERT(sizeof(PS5_HP_PROGRAM_OUT) == 144);
++typedef struct { ULONG Size, ClockKhz; USHORT H, Hs, He, Ht, V, Vs, Ve, Vt; UCHAR Hpos, Vpos, Reserved[2]; } PS5_HP_TIMING_IN;
++C_ASSERT(sizeof(PS5_HP_TIMING_IN) == 28);
++typedef struct { ULONG Size, Major, Minor, Patch, Caps; } PS5_PWR_VERSION_OUT;
++
++// 0.7.216.1235 generic modes: ids below PS5_MODE_COUNT are the compiled replays (unchanged path, mode id to ps5pwr); ids from
++// PS5_GEN_BASE are timings the monitor offers, their replay computed with the DML at list time (ps5hp/dcn201-generic.c,
++// host-tested against every compiled replay) and the bridge programmed from the timing (ps5pwr 1.28+).
++#define PS5_GEN_BASE 32u
++#define PS5_GEN_MAX 14u
++#define PS5_GEN_TAG '5neG'
++typedef struct { BOOLEAN Used; struct ps5_timing T; USHORT Hz; struct ps5_dcn201_generic_mode G; } PS5_GEN_SLOT;
++typedef struct { ULONG Id; struct ps5_timing T; const struct ps5_dcn201_mode_replay* R; BOOLEAN Generic; char Name[48]; } HP_MODE;
++static PS5_GEN_SLOT g_Gen[PS5_GEN_MAX];
++static ULONG g_GenKey = ~0ul, g_PwrCaps, g_PwrCapsRead;
++static FAST_MUTEX g_GenLock;
++static volatile LONG g_GenLockInit;
++static struct ps5_dcn201_generic_mode g_HpTarget, g_HpBack;   // private copies for a mode change and its way back
+ 
+ static volatile LONG g_Ps5HpBlack;          // 1: the black test pattern waits for the first flip at the new size
+ 
+@@ -56,6 +78,54 @@
+     }
+ }
+ 
++static void GenLock(void)
++{
++    if (InterlockedCompareExchange(&g_GenLockInit, 1, 0) == 0) { ExInitializeFastMutex(&g_GenLock); InterlockedExchange(&g_GenLockInit, 2); }
++    while (InterlockedCompareExchange(&g_GenLockInit, 2, 2) != 2) KeStallExecutionProcessor(1);
++    ExAcquireFastMutex(&g_GenLock);
++}
++static void GenUnlock(void) { ExReleaseFastMutex(&g_GenLock); }
++static BOOLEAN GenBridgeOk(void)                               // ps5pwr programs the bridge for a timing (caps 0x100000)
++{
++    if (!g_PwrCapsRead) {
++        PS5_PWR_VERSION_OUT v;
++        RtlZeroMemory(&v, sizeof(v));
++        if (NT_SUCCESS(Ps5PwrIoctl(PS5PWR_IOCTL_VERSION, NULL, 0, &v, sizeof(v))) && v.Size >= sizeof(v)) {   // retried until ps5pwr answers
++            g_PwrCaps = v.Caps; g_PwrCapsRead = 1;
++            GuardLog("ps5 genmode: ps5pwr %lu.%lu.%lu caps %08lX", v.Major, v.Minor, v.Patch, v.Caps);
++        }
++    }
++    return (g_PwrCaps & 0x100000u) != 0;
++}
++static BOOLEAN SameTiming(const struct ps5_timing* a, const struct ps5_timing* b)
++{
++    return a->clock_khz == b->clock_khz && a->h == b->h && a->hs == b->hs && a->he == b->he && a->ht == b->ht &&
++           a->v == b->v && a->vs == b->vs && a->ve == b->ve && a->vt == b->vt;
++}
++// Resolve a mode id: the compiled replay with its table timing, or a generic slot (copied into Copy for the caller).
++static BOOLEAN HpResolve(ULONG Id, HP_MODE* M, struct ps5_dcn201_generic_mode* Copy)
++{
++    RtlZeroMemory(M, sizeof(*M));
++    M->Id = Id;
++    if (Id < PS5_MODE_COUNT) {
++        M->R = Ps5HpReplay(Id);
++        if (M->R == NULL) return FALSE;
++        M->T = ps5_display_modes[Id].t;
++        (void)RtlStringCbCopyA(M->Name, sizeof(M->Name), ps5_display_modes[Id].name);
++        return TRUE;
++    }
++    if (Id < PS5_GEN_BASE || Id >= PS5_GEN_BASE + PS5_GEN_MAX || Copy == NULL) return FALSE;
++    GenLock();
++    if (g_Gen[Id - PS5_GEN_BASE].Used) {
++        const PS5_GEN_SLOT* s = &g_Gen[Id - PS5_GEN_BASE];
++        *Copy = s->G; Copy->replay.rows = Copy->rows;
++        M->T = s->T; M->R = &Copy->replay; M->Generic = TRUE;
++        (void)RtlStringCbPrintfA(M->Name, sizeof(M->Name), "%ux%u@%u (generic %lu kHz)", s->T.h, s->T.v, s->Hz, s->T.clock_khz);
++    }
++    GenUnlock();
++    return M->R != NULL;
++}
++
+ // ---- BAR5 access for this sequence only ----------------------------------------------------------------------
+ static BOOLEAN HpWritable(uint32_t Off) { return (Off & 3u) == 0 && ((Off >= 0x480u && Off < 0x600u) || (Off >= 0xE000u && Off < 0x18000u)); }
+ static BOOLEAN HpReadable(uint32_t Off) { return HpWritable(Off) || ((Off & 3u) == 0 && Off >= 0x6C800u && Off < 0x6CA00u); }
+@@ -146,11 +216,11 @@
+ }
+ 
+ // One mode start on a running console. 0 = done, else the step that failed (*Detail = its result).
+-static ULONG HpProgram(BC250_DEVICE* Device, ULONG Id, BOOLEAN Stop, LONG* Detail)
++static ULONG HpProgram(BC250_DEVICE* Device, const HP_MODE* Mode, BOOLEAN Stop, LONG* Detail)
+ {
+     const struct ps5_dcn201_mmio io = { Device, HpRead, HpWrite, HpDelay };
+-    const struct ps5_dcn201_mode_replay* R = Ps5HpReplay(Id);
+-    const struct ps5_mode_entry* M = &ps5_display_modes[Id];
++    const struct ps5_dcn201_mode_replay* R = Mode->R;
++    const struct { const char* name; struct ps5_timing t; } m = { Mode->Name, Mode->T }, *M = &m;   // the fields used below
+     struct ps5_dcn201_dispclk_result clk;
+     struct ps5_dcn201_register_write otg[10];
+     struct ps5_dcn201_global_sync sync;
+@@ -182,9 +252,16 @@
+     if (r) { *Detail = r; return HP_STEP_UNBLANK; }
+     if ((r = HpVsc(&io, M->t.clock_khz)) != 0) { *Detail = r; return HP_STEP_VSC; }
+     RtlZeroMemory(&prog, sizeof(prog));
+-    prog.Result = (LONG)Id;                                      // in: the mode id (first ULONG of the buffer)
++    prog.Result = (LONG)Mode->Id;                                // in: the mode id (first ULONG of the buffer)
+     {
+-        NTSTATUS st = Ps5PwrIoctl(PS5PWR_IOCTL_HP_PROGRAM, &prog, sizeof(prog), &prog, sizeof(prog));
++        NTSTATUS st;
++        if (Mode->Generic) {                                     // 0.7.216.1235: the bridge for this timing
++            PS5_HP_TIMING_IN in;
++            RtlZeroMemory(&in, sizeof(in));
++            in.Size = sizeof(in); in.ClockKhz = M->t.clock_khz; in.H = M->t.h; in.Hs = M->t.hs; in.He = M->t.he; in.Ht = M->t.ht;
++            in.V = M->t.v; in.Vs = M->t.vs; in.Ve = M->t.ve; in.Vt = M->t.vt; in.Hpos = M->t.hpos; in.Vpos = M->t.vpos;
++            st = Ps5PwrIoctl(PS5PWR_IOCTL_HP_PROGRAM_TIMING, &in, sizeof(in), &prog, sizeof(prog));
++        } else st = Ps5PwrIoctl(PS5PWR_IOCTL_HP_PROGRAM, &prog, sizeof(prog), &prog, sizeof(prog));
+         GuardLog("ps5 hpmode: %s FLAVA3 through ps5pwr 0x%08X result %ld, %lu stages, last %lu", M->name, (ULONG)st, prog.Result,
+                  prog.Count, prog.LastStage);
+         if (!NT_SUCCESS(st) || prog.Result != 0) { *Detail = NT_SUCCESS(st) ? prog.Result : (LONG)st; return HP_STEP_FLAVA3; }
+@@ -208,7 +285,20 @@
+             return id;
+         hit = hit == ~0ul ? id : ~1ul;                           // same size, other clock: only if unique
+     }
+-    return hit < PS5_MODE_COUNT ? hit : ~0ul;
++    if (hit < PS5_MODE_COUNT) return hit;
++    if (Device->InheritedSignalValid) {                          // 0.7.216.1235: a generic mode runs (exact timing only)
++        ULONG k, found = ~0ul;
++        GenLock();
++        for (k = 0; k < PS5_GEN_MAX && found == ~0ul; k++) {
++            const struct ps5_timing* t = &g_Gen[k].T;
++            if (g_Gen[k].Used && t->h == Device->Post.Width && t->v == Device->Post.Height &&
++                (ULONGLONG)t->clock_khz * 1000ull == Device->InheritedSignal.PixelRate &&
++                (ULONG)t->ht == (ULONG)Device->InheritedSignal.TotalSize.cx && (ULONG)t->vt == (ULONG)Device->InheritedSignal.TotalSize.cy) found = PS5_GEN_BASE + k;
++        }
++        GenUnlock();
++        return found;
++    }
++    return ~0ul;
+ }
+ 
+ static void HpSignal(const struct ps5_timing* t, D3DKMDT_VIDEO_SIGNAL_INFO* s)
+@@ -225,20 +315,23 @@
+ 
+ NTSTATUS Ps5HpModeChange(_Inout_ BC250_DEVICE* Device, ULONG ModeId, ULONG ClockKhz, USHORT H, USHORT V)
+ {
+-    const struct ps5_dcn201_mode_replay* R = Ps5HpReplay(ModeId);
++    HP_MODE target, current;
++    const struct ps5_dcn201_mode_replay* R;
+     ULONG cur, step, back = 0, generation = 0, pitch;
+     LONG detail = 0, backDetail = 0;
+     D3DKMDT_VIDEO_SIGNAL_INFO signal;
+     NTSTATUS status;
+     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+-    if (R == NULL || ModeId >= PS5_MODE_COUNT) { GuardLog("ps5 hpmode: mode %lu has no replay in this build", ModeId); return STATUS_NOT_SUPPORTED; }
++    if (!HpResolve(ModeId, &target, &g_HpTarget)) { GuardLog("ps5 hpmode: mode %lu has no replay in this build", ModeId); return STATUS_NOT_SUPPORTED; }
++    R = target.R;
+     {
+-        const struct ps5_timing* t = &ps5_display_modes[ModeId].t;
++        const struct ps5_timing* t = &target.T;
+         if (t->h != H || t->v != V || t->clock_khz != ClockKhz || R->width != t->h || R->height != t->v) {
+             GuardLog("ps5 hpmode: pick %ux%u %lu kHz does not match mode %lu (%ux%u %lu kHz)", H, V, ClockKhz, ModeId, t->h, t->v, t->clock_khz);
+             return STATUS_INVALID_PARAMETER;
+         }
+     }
++    if (target.Generic && !GenBridgeOk()) { GuardLog("ps5 hpmode: %s needs ps5pwr 1.28+ for the bridge", target.Name); return STATUS_NOT_SUPPORTED; }
+     pitch = R->pitch_pixels * 4u;
+     if (pitch != DcnPrimaryPitch(R->width) || !Device->FullWddm || Device->Mmio == NULL || !Device->DcnWriteEnabled ||
+         !Device->Ps5SplitPipe || !Device->Ps5SplitMirror || Device->VidPnFlipEnabled || ConnectorIsEnabled(Device) ||
+@@ -251,28 +344,29 @@
+         return STATUS_NOT_SUPPORTED;
+     }
+     cur = HpCurrentMode(Device);
+-    if (cur == ModeId) { GuardLog("ps5 hpmode: mode %lu (%s) already runs", ModeId, ps5_display_modes[ModeId].name); return STATUS_ALREADY_COMPLETE; }
+-    if (cur == ~0ul) {                                          // without the current mode there is no way back (K6)
++    if (cur == ModeId) { GuardLog("ps5 hpmode: mode %lu (%s) already runs", ModeId, target.Name); return STATUS_ALREADY_COMPLETE; }
++    if (cur == ~0ul || !HpResolve(cur, &current, &g_HpBack)) {   // without the current mode there is no way back (K6)
+         GuardLog("ps5 hpmode: refused: the running mode %ux%u is none of the replays", Device->Post.Width, Device->Post.Height);
+         return STATUS_NOT_SUPPORTED;
+     }
++    if (current.Generic && !GenBridgeOk()) { GuardLog("ps5 hpmode: refused: no way back to %s without ps5pwr 1.28+", current.Name); return STATUS_NOT_SUPPORTED; }
+     status = ModesetPs5ModeBegin(Device, &generation);
+     if (!NT_SUCCESS(status)) return status;
+-    GuardLog("ps5 hpmode: %s -> %s", ps5_display_modes[cur].name, ps5_display_modes[ModeId].name);
++    GuardLog("ps5 hpmode: %s -> %s", current.Name, target.Name);
+     GuardPs5Note(L"HotplugModeFrom", cur);
+-    step = HpProgram(Device, ModeId, TRUE, &detail);
++    step = HpProgram(Device, &target, TRUE, &detail);
+     GuardPs5Note(L"HotplugModeStep", step);
+     if (step == 0) {
+-        HpSignal(&ps5_display_modes[ModeId].t, &signal);
++        HpSignal(&target.T, &signal);
+         InterlockedExchange(&g_Ps5HpBlack, 1);
+         ModesetPs5ModeEnd(Device, generation, TRUE, R->width, R->height, pitch, &signal);
+         GuardPs5Note(L"HotplugModeId", ModeId);
+         return STATUS_SUCCESS;
+     }
+-    GuardLog("ps5 hpmode: %s failed at step %lu (%ld) - back to %s", ps5_display_modes[ModeId].name, step, detail, ps5_display_modes[cur].name);
+-    back = HpProgram(Device, cur, TRUE, &backDetail);            // K6: the previous mode, the same sequence
+-    if (back) GuardLog("ps5 hpmode: the way back to %s failed at step %lu (%ld) - the display may stay dark", ps5_display_modes[cur].name, back, backDetail);
+-    else GuardLog("ps5 hpmode: %s programmed again", ps5_display_modes[cur].name);
++    GuardLog("ps5 hpmode: %s failed at step %lu (%ld) - back to %s", target.Name, step, detail, current.Name);
++    back = HpProgram(Device, &current, TRUE, &backDetail);       // K6: the previous mode, the same sequence
++    if (back) GuardLog("ps5 hpmode: the way back to %s failed at step %lu (%ld) - the display may stay dark", current.Name, back, backDetail);
++    else GuardLog("ps5 hpmode: %s programmed again", current.Name);
+     GuardPs5Note(L"HotplugModeBackStep", back);
+     InterlockedExchange(&g_Ps5HpBlack, 1);                       // the replay left the firmware surface: black until a flip
+     ModesetPs5ModeEnd(Device, generation, FALSE, 0, 0, 0, NULL);
+@@ -288,27 +382,82 @@
+ }
+ BOOLEAN Ps5HpBlackPending(void) { return InterlockedCompareExchange(&g_Ps5HpBlack, 0, 0) != 0; }
+ 
++// 0.7.216.1235: the generic table for this EDID - every candidate (ps5_edid_candidates: bridge rules of PS5 Linux, sink TMDS,
++// pipe limits) that is not a compiled mode and whose replay the DML builds; the slot of a generic mode that still runs is kept.
++static ULONG GenEdidKey(const UCHAR* E, ULONG Len)
++{
++    ULONG h = 2166136261u, i;
++    for (i = 0; i < Len; i++) { h ^= E[i]; h *= 16777619u; }
++    return h ^ Len;
++}
++static void GenRebuild(const BC250_DEVICE* Device, const struct ps5_edid_info* Info)
++{
++    static struct ps5_mode_candidate c[24];
++    static PS5_GEN_SLOT keep;
++    XSTATE_SAVE xs;
++    void* work;
++    ULONG n, k, used = 0, kept = 0, refused = 0;
++    BOOLEAN haveKeep = FALSE;
++    for (k = 0; k < PS5_GEN_MAX; k++)                            // a generic mode that runs now stays offered (way back)
++        if (g_Gen[k].Used && Device->InheritedSignalValid && g_Gen[k].T.h == Device->Post.Width && g_Gen[k].T.v == Device->Post.Height &&
++            (ULONGLONG)g_Gen[k].T.clock_khz * 1000ull == Device->InheritedSignal.PixelRate) { keep = g_Gen[k]; haveKeep = TRUE; }
++    RtlZeroMemory(g_Gen, sizeof(g_Gen));
++    if (haveKeep) { g_Gen[0] = keep; g_Gen[0].G.replay.rows = g_Gen[0].G.rows; used = kept = 1; }
++    n = ps5_edid_candidates(Info, c, 24);
++    work = ExAllocatePool2(POOL_FLAG_NON_PAGED, Bc250Dml201WorkspaceSize(), PS5_GEN_TAG);
++    if (work == NULL) { GuardLog("ps5 genmode: no memory for the DML workspace"); return; }
++    if (!NT_SUCCESS(KeSaveExtendedProcessorState(XSTATE_MASK_LEGACY, &xs))) { ExFreePoolWithTag(work, PS5_GEN_TAG); return; }
++    for (k = 0; k < n && used < PS5_GEN_MAX; k++) {
++        ULONG id, dup = 0;
++        int rc;
++        for (id = 0; id < PS5_MODE_COUNT && !dup; id++) dup = Ps5HpReplay(id) != NULL && SameTiming(&ps5_display_modes[id].t, &c[k].t);
++        for (id = 0; id < used && !dup; id++) dup = SameTiming(&g_Gen[id].T, &c[k].t);
++        if (dup) continue;
++        rc = ps5_dcn201_generic_build(&c[k].t, work, Bc250Dml201WorkspaceSize(), &g_Gen[used].G);
++        if (rc) { refused++; GuardLog("ps5 genmode: %ux%u@%u %lu kHz refused by the pipe (%d)", c[k].t.h, c[k].t.v, c[k].refresh_hz, c[k].t.clock_khz, rc); continue; }
++        g_Gen[used].G.replay.rows = g_Gen[used].G.rows;
++        g_Gen[used].T = c[k].t; g_Gen[used].Hz = c[k].refresh_hz; g_Gen[used].Used = TRUE;
++        GuardLog("ps5 genmode: %ux%u@%u %lu kHz offered (slot %lu, dentist %08X, vstartup %u)", c[k].t.h, c[k].t.v, c[k].refresh_hz,
++                 c[k].t.clock_khz, used, g_Gen[used].G.replay.dentist, g_Gen[used].G.replay.sync[0]);
++        used++;
++    }
++    KeRestoreExtendedProcessorState(&xs);
++    ExFreePoolWithTag(work, PS5_GEN_TAG);
++    GuardLog("ps5 genmode: %lu candidate(s), %lu generic mode(s) (%lu kept), %lu refused", n, used, kept, refused);
++}
++
++BOOLEAN Ps5HpModeTiming(ULONG Id, ULONG* ClockKhz, USHORT* H, USHORT* V)
++{
++    HP_MODE m;
++    static struct ps5_dcn201_generic_mode scratch;              // callers are serialised by dxgkrnl (commit path)
++    if (!HpResolve(Id, &m, &scratch)) return FALSE;
++    *ClockKhz = m.T.clock_khz; *H = m.T.h; *V = m.T.v;
++    return TRUE;
++}
++
+ // 0.7.216.1230: the running mode, then the replay modes the EDID offers that Ps5HpModeChange would accept (same pitch rule,
+ // surface below the firmware tail). The EDID is the one served to Windows (boot variable or the last hotplug).
++// 0.7.216.1235: plus the generic modes (ps5pwr 1.28+); Preferred = the panel's native resolution at its highest refresh.
+ ULONG Ps5RealModes(_In_ const BC250_DEVICE* Device, _Out_writes_(PS5_REAL_MODE_MAX) PS5_REAL_MODE* Out)
+ {
+     static struct ps5_edid_info info;               /* 1.4 KB: not on the stack; callers are serialised by dxgkrnl */
+     static volatile LONG lastKey = -1;
+-    ULONG n = 0, cur = HpCurrentMode(Device), id;
++    ULONG n = 0, cur = HpCurrentMode(Device), id, k, best = 0;
+     LONG key;
+-    BOOLEAN changed;
++    BOOLEAN changed, native = FALSE;
+     if (!Device->InheritedSignalValid) return 0;
++    RtlZeroMemory(Out, sizeof(PS5_REAL_MODE) * PS5_REAL_MODE_MAX);
+     Out[0].Id = cur; Out[0].Width = Device->Post.Width; Out[0].Height = Device->Post.Height; Out[0].Pitch = Device->Post.Pitch;
+     Out[0].Signal = Device->InheritedSignal; n = 1;
+-    key = (LONG)((Ps5HpRealModesOn() ? 1 : 0) | (cur < PS5_MODE_COUNT ? 2 : 0) | (Device->Modeset.DescriptorServed ? 4 : 0) |
++    key = (LONG)((Ps5HpRealModesOn() ? 1 : 0) | (cur != ~0ul ? 2 : 0) | (Device->Modeset.DescriptorServed ? 4 : 0) |
+                  (Device->Modeset.EdidLength >= 128 ? 8 : 0) | (cur & 0xff) << 8);
+     changed = InterlockedExchange(&lastKey, key) != key;
+     if (changed) GuardPs5Note(L"RealModeKey", (ULONG)key);
+     if (changed)
+         GuardLog("ps5 realmode: on %u current %lu descriptor %u edid %lu bytes", Ps5HpRealModesOn(), cur,
+                  (UINT)Device->Modeset.DescriptorServed, Device->Modeset.EdidLength);
+-    if (!Ps5HpRealModesOn() || cur >= PS5_MODE_COUNT || !Device->Modeset.DescriptorServed || Device->Modeset.EdidLength < 128) return n;
+-    if (ps5_edid_parse(Device->Modeset.Edid, Device->Modeset.EdidLength, &info) != 0) { if (changed) GuardLog("ps5 realmode: EDID not parsed"); return n; }
++    if (!Ps5HpRealModesOn() || cur == ~0ul || !Device->Modeset.DescriptorServed || Device->Modeset.EdidLength < 128) { Out[0].Preferred = TRUE; return n; }
++    if (ps5_edid_parse(Device->Modeset.Edid, Device->Modeset.EdidLength, &info) != 0) { if (changed) GuardLog("ps5 realmode: EDID not parsed"); Out[0].Preferred = TRUE; return n; }
+     for (id = 0; id < PS5_MODE_COUNT && n < PS5_REAL_MODE_MAX; id++) {
+         const struct ps5_dcn201_mode_replay* R = Ps5HpReplay(id);
+         const struct ps5_timing* t = &ps5_display_modes[id].t;
+@@ -322,11 +471,38 @@
+         HpSignal(t, &Out[n].Signal);
+         n++;
+     }
++    if (GenBridgeOk()) {                                         // 0.7.216.1235: the generic modes of this EDID
++        ULONG ek = GenEdidKey(Device->Modeset.Edid, Device->Modeset.EdidLength);
++        GenLock();
++        if (ek != g_GenKey) { GenRebuild(Device, &info); g_GenKey = ek; }
++        for (k = 0; k < PS5_GEN_MAX && n < PS5_REAL_MODE_MAX; k++) {
++            const PS5_GEN_SLOT* s = &g_Gen[k];
++            ULONG pitch = s->G.replay.pitch_pixels * 4u;
++            if (!s->Used || PS5_GEN_BASE + k == cur || pitch != DcnPrimaryPitch(s->T.h)) continue;
++            Out[n].Id = PS5_GEN_BASE + k; Out[n].Width = s->T.h; Out[n].Height = s->T.v; Out[n].Pitch = pitch;
++            HpSignal(&s->T, &Out[n].Signal);
++            n++;
++        }
++        GenUnlock();
++    }
++    for (k = 0; k < n; k++) {                                    // the panel's native resolution at its highest refresh
++        const D3DKMDT_VIDEO_SIGNAL_INFO* s = &Out[k].Signal;
++        ULONGLONG hzk = s->VSyncFreq.Denominator ? (ULONGLONG)s->VSyncFreq.Numerator * 1000ull / s->VSyncFreq.Denominator : 0;
++        const D3DKMDT_VIDEO_SIGNAL_INFO* b = &Out[best].Signal;
++        ULONGLONG hzb = b->VSyncFreq.Denominator ? (ULONGLONG)b->VSyncFreq.Numerator * 1000ull / b->VSyncFreq.Denominator : 0;
++        BOOLEAN nk = info.has_preferred && Out[k].Width == info.dtd[0].h && Out[k].Height == info.dtd[0].v;
++        ULONGLONG ak = (ULONGLONG)Out[k].Width * Out[k].Height, ab = (ULONGLONG)Out[best].Width * Out[best].Height;
++        if (k == 0) { native = nk; continue; }
++        if (nk && !native) { best = k; native = TRUE; continue; }
++        if (nk != native) continue;
++        if (native ? hzk > hzb : (ak > ab || (ak == ab && hzk > hzb))) best = k;
++    }
++    Out[best].Preferred = TRUE;
+     {
+         static volatile LONG calls;
+         LONG c = InterlockedIncrement(&calls);
+-        if (c <= 40 || (c % 200) == 0) GuardLog("ps5 realmode: call %ld -> %lu mode(s)%s%s%s", c, n, n > 1 ? " +" : "",
+-                                               n > 1 ? ps5_display_modes[Out[1].Id].name : "", n > 2 ? " ..." : "");
++        if (c <= 40 || (c % 200) == 0) GuardLog("ps5 realmode: call %ld -> %lu mode(s), preferred %lux%lu (id %lu)", c, n,
++                                               Out[best].Width, Out[best].Height, Out[best].Id);
+     }
+     return n;
+ }
+@@ -336,4 +512,5 @@
+ void Ps5HpAfterFlip(BC250_DEVICE* Device) { UNREFERENCED_PARAMETER(Device); }
+ BOOLEAN Ps5HpBlackPending(void) { return FALSE; }
+ ULONG Ps5RealModes(const BC250_DEVICE* Device, PS5_REAL_MODE* Out) { UNREFERENCED_PARAMETER(Device); UNREFERENCED_PARAMETER(Out); return 0; }
++BOOLEAN Ps5HpModeTiming(ULONG Id, ULONG* ClockKhz, USHORT* H, USHORT* V) { UNREFERENCED_PARAMETER(Id); UNREFERENCED_PARAMETER(ClockKhz); UNREFERENCED_PARAMETER(H); UNREFERENCED_PARAMETER(V); return FALSE; }
+ #endif
+--- a/driver/shim/bc250_dml201.c
++++ b/driver/shim/bc250_dml201.c
+@@ -373,6 +373,17 @@
+  * of every replayed mode): voltage level from the unsplit pipe, then two hsplit pipes with viewport_width_max unset,
+  * per-pipe viewport vp[k] and recout rec[k], full_recout = the plane's recout. VStartup/VUpdate/VReady and the DLG/TTU/RQ
+  * come from the split population. Same workspace/FPU contract as Bc250Dml201Plan. */
++/* 0.7.216.1235: dentist_get_did_from_divider of dcn20 clk_mgr - divider = 4 * VCO / clock (truncated: clock >= request) */
++static unsigned int dentistDid(double clkKhz, unsigned int vcoKhz)
++{
++    unsigned int div = 0;
++    if (!(clkKhz > 0.0) || !asUint(4.0 * vcoKhz / clkKhz, &div)) return 0x7e;
++    if (div < 64) return 0x08 + (div > 8 ? div : 8) - 8;
++    if (div < 128) return 0x40 + (div - 64) / 2;
++    if (div < 248) return 0x60 + (div - 128) / 4;
++    return 0x7e;
++}
++
+ static void splitPipe(const BC250_DML201_INPUT *i, display_e2e_pipe_params_st *p, unsigned vp, unsigned rec)
+ {
+     pipeInput(i, p);
+@@ -447,6 +458,12 @@
+         p[0].clks_cfg.dcfclk_mhz = lib->soc.clock_limits[cl].dcfclk_mhz;
+         p[0].clks_cfg.socclk_mhz = lib->soc.clock_limits[cl].socclk_mhz;
+         if (!watermarks(lib, p, 2, &o[0].Watermarks[idx])) goto done;
++        {   /* 0.7.216.1235: wm_ns * refclk_mhz / 1000 from the unrounded value, clamped to the register width */
++            double cyc = get_wm_dram_clock_change(lib, p, 2) * 1000.0 * input->DchubRefClockKhz / 1000.0 / 1000.0;
++            unsigned int c = 0;
++            if (!asUint(cyc, &c)) goto done;
++            o[0].WmDramRefCycles[idx] = c > 0x1fffffu ? 0x1fffffu : c;
++        }
+     }
+     for (n = 0; n < 2; ++n) {
+         o[n].VoltageLevel = vlevel; o[n].BboxDefaults = 1;
+@@ -462,7 +479,8 @@
+             !ceilUint(lib->vba.DRAMSpeed * 1000 / 16, &o[n].DramClockKhz)) goto done;
+         if (!o[n].VStartup || o[n].VStartup >= input->VTotal - input->VActive || !o[n].VUpdateWidth) goto done;
+         o[n].Destination = p[n].pipe.dest;
+-        if (n) memcpy(o[n].Watermarks, o[0].Watermarks, sizeof(o[n].Watermarks));
++        if (n) { memcpy(o[n].Watermarks, o[0].Watermarks, sizeof(o[n].Watermarks)); memcpy(o[n].WmDramRefCycles, o[0].WmDramRefCycles, sizeof(o[n].WmDramRefCycles)); }
++        o[n].DispClkDid = dentistDid(dispclk * 1000.0, input->DentistVcoKhz); o[n].DppClkDid = dentistDid(dppclk * 1000.0, input->DentistVcoKhz);
+     }
+     result = BC250_DML201_OK;
+ done:
+--- a/driver/shim/bc250_dml201.h
++++ b/driver/shim/bc250_dml201.h
+@@ -39,6 +39,9 @@
+     display_ttu_regs_st Ttu;
+     display_pipe_dest_params_st Destination;
+     BC250_DML201_WATERMARKS Watermarks[4];
++    /* 0.7.216.1235 (PlanSplit only): register values from the unrounded DML results, as PS5 Linux / generic-dcn derive
++     * them - DRAM clock-change watermarks A..D in DCHUB reference cycles (truncated) and the dentist DIDs of DISPCLK/DPPCLK */
++    unsigned int WmDramRefCycles[4], DispClkDid, DppClkDid;
+ } BC250_DML201_PLAN;
+ size_t Bc250Dml201WorkspaceSize(void);
+ /* Workspace must be naturally aligned, private to this call, and at least the

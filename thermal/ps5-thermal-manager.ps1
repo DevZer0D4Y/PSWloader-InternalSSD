@@ -1,5 +1,11 @@
-# ps5-thermal-manager.ps1 v1.12.1 - heat and clock management for PS5 native Windows (description below the changelog).
+# ps5-thermal-manager.ps1 v1.13.0 - heat and clock management for PS5 native Windows (description below the changelog).
 # Changelog:
+#   v1.13.0: Windows power settings control the CPU clock again. (1) The "Maximum processor state" of the active plan stays the
+#     user's: the manager no longer sets it to the preset value at every start and to 100 % at stop - it writes
+#     min(user value, thermal step) and gives the user's value back (a value the user sets later is taken over within 10 s;
+#     kept in HKLM\SOFTWARE\PSWloader UserCpuMaxPercent / PlanCpuWritten). (2) The Windows power mode sets the CPU ceiling of
+#     the clock bridge (ps5pwr 1.22+): Best power efficiency -> at most 2400 MHz, Energy saver -> at most 1600 MHz, Balanced /
+#     Best performance -> the preset (event cpu_power_mode).
 #   v1.12.1: PS5 Pro: -OcMaxMhz and the OC force path were capped at the Fat/Slim clock 2230 - Performance ran the Pro GPU
 #     at 2230 instead of 2350; now capped at the stock clock of the console.
 #   v1.12.0: CPU clock bridge (power plans work, the CPU clocks down when idle): with ps5pwr 1.22+ (caps 0x10000) the driver
@@ -453,6 +459,37 @@ function Set-CpuMax([int]$p) {
   powercfg /setdcvalueindex scheme_current sub_processor PROCTHROTTLEMAX $p | Out-Null
   powercfg /setactive scheme_current | Out-Null
 }
+# v1.13.0: the user's plan value and the Windows power mode (see the changelog)
+$PswKey = 'HKLM:\SOFTWARE\PSWloader'
+function Get-PlanCpuMax {   # AC index of PROCTHROTTLEMAX in the active scheme: the second-to-last hex value of powercfg /query (any language)
+  try { $h = @([regex]::Matches(((powercfg /query scheme_current sub_processor PROCTHROTTLEMAX) -join "`n"), '0x[0-9a-fA-F]{8}') | ForEach-Object { [Convert]::ToInt32($_.Value.Substring(2), 16) })
+        if ($h.Count -ge 2 -and $h[-2] -ge 1 -and $h[-2] -le 100) { return $h[-2] } } catch { }
+  return $null
+}
+function Save-PlanState {
+  try { if (-not (Test-Path $PswKey)) { New-Item -Path $PswKey -Force | Out-Null }
+        Set-ItemProperty -LiteralPath $PswKey -Name UserCpuMaxPercent -Value $script:UserCpuMax -Type DWord
+        Set-ItemProperty -LiteralPath $PswKey -Name PlanCpuWritten -Value $script:PlanWritten -Type DWord } catch { }
+}
+function Update-CpuMax {   # the plan gets min(user value, thermal step); written only on a change
+  $v = [Math]::Min($script:UserCpuMax, $cpu)
+  if ($v -ne $script:PlanWritten) { Set-CpuMax $v; $script:PlanWritten = $v; Save-PlanState }
+}
+try {
+  Add-Type -ErrorAction Stop -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class PswPowerMode {
+  [StructLayout(LayoutKind.Sequential)] public struct SPS { public byte AcLine, BatteryFlag, BatteryPercent, SystemStatusFlag; public int LifeTime, FullLifeTime; }
+  [DllImport("kernel32.dll")] public static extern bool GetSystemPowerStatus(out SPS s);
+  [DllImport("powrprof.dll")] public static extern uint PowerGetEffectiveOverlayScheme(out Guid g);
+}
+'@
+} catch { }
+function Get-PowerModeCap {   # CPU MHz ceiling of the Windows power mode, 0 = none
+  try { $s = New-Object PswPowerMode+SPS; if ([PswPowerMode]::GetSystemPowerStatus([ref]$s) -and ($s.SystemStatusFlag -band 1)) { return 1600 } } catch { }
+  try { $g = [Guid]::Empty; if ([PswPowerMode]::PowerGetEffectiveOverlayScheme([ref]$g) -eq 0 -and $g -eq [Guid]'961cc777-2547-4f9d-8174-7d86181b8a7a') { return 2400 } } catch { }
+  return 0
+}
 function Set-Fan {   # one attempt; the main loop retries every 30 s until verified, then every 10 min
   try {
     $s = & $Driver -SetFanTargetTemp $FanTargetC | ConvertFrom-Json
@@ -468,7 +505,13 @@ function Request-Gpu([int]$mhz) {
 $gpu = $false; $gpuSet = 0; $limit = [double]$MaxMhz
 try { $q = & $Driver -GfxClk | ConvertFrom-Json; if ($q.status -eq 0) { $gpu = $true; $gpuSet = [int]$q.mhz } } catch { }
 if ($gpu -and $gpuSet -gt 0) { $limit = [double][Math]::Min($gpuSet, $MaxMhz) }
-$cpu = $CpuMaxPercent; Set-CpuMax $cpu
+$cpu = $CpuMaxPercent
+$script:UserCpuMax = Get-PlanCpuMax; $script:PlanWritten = -1   # v1.13.0: the plan's value is the user's, unless it is the one the manager wrote last
+try { $pk = Get-ItemProperty -LiteralPath $PswKey -ErrorAction Stop
+      if ($null -ne $pk.PlanCpuWritten -and $null -ne $pk.UserCpuMaxPercent -and $script:UserCpuMax -eq [int]$pk.PlanCpuWritten) { $script:UserCpuMax = [int]$pk.UserCpuMaxPercent } } catch { }
+if ($null -eq $script:UserCpuMax) { $script:UserCpuMax = 100 }
+Update-CpuMax
+$modeCap = -1; $lastPlanPoll = Get-Date
 $PwrPar = 'HKLM:\SYSTEM\CurrentControlSet\Services\ps5pwr\Parameters'
 function Set-BridgeReg([string]$Name, [int]$Value) { try { Set-ItemProperty -LiteralPath $PwrPar -Name $Name -Value $Value -Type DWord -ErrorAction Stop } catch { W ([ordered]@{ event = 'bridge_reg_error'; name = $Name; error = $_.Exception.Message }) } }
 if ($DriverHasBridge) {   # v1.12.0: the driver owns the window; the plan's minimum state lets Windows clock down when idle
@@ -636,7 +679,18 @@ while ($true) {
   $newCpu = $cpu
   if ($t -ge $CpuHighC -and $cpu -gt $CpuMinPercent) { $newCpu = [Math]::Max($CpuMinPercent, $cpu - 10) }
   elseif ($t -le $CpuLowC -and $cpu -lt $CpuMaxPercent) { $newCpu = [Math]::Min($CpuMaxPercent, $cpu + 10) }
-  if ($newCpu -ne $cpu) { Set-CpuMax $newCpu; W ([ordered]@{ event = 'cpu_max'; tctl_c = $t; from = $cpu; to = $newCpu }); $cpu = $newCpu }
+  if ($newCpu -ne $cpu) { W ([ordered]@{ event = 'cpu_max'; tctl_c = $t; from = $cpu; to = $newCpu; user_max = $script:UserCpuMax }); $cpu = $newCpu; Update-CpuMax }
+  if (((Get-Date) - $lastPlanPoll).TotalSeconds -ge 10) {   # v1.13.0: user plan value + Windows power mode
+    $lastPlanPoll = Get-Date
+    $pv = Get-PlanCpuMax
+    if ($null -ne $pv -and $pv -ne $script:PlanWritten) { W ([ordered]@{ event = 'cpu_plan_user'; from = $script:UserCpuMax; to = $pv }); $script:UserCpuMax = $pv; $script:PlanWritten = $pv; Save-PlanState; Update-CpuMax }
+    if ($DriverHasBridge) {
+      $mc = Get-PowerModeCap
+      if ($mc -ne $modeCap) {
+        $eff = if ($mc -gt 0) { [Math]::Min($BridgeCpuMhz, $mc) } else { $BridgeCpuMhz }
+        Set-BridgeReg 'BridgeCpuMaxMhz' $eff; W ([ordered]@{ event = 'cpu_power_mode'; cap_mhz = $mc; bridge_cpu_max_mhz = $eff }); $modeCap = $mc }
+    }
+  }
   # v1.6.7 proportional fan on raw Tctl (v1.6.6 was too slow: Tctl rose 70 -> 97 C in 5 s under a sudden full load while the
   # EMC servo still saw 72 C). Every poll: wanted EMC target = preset - 1.5 * (Tctl_raw - (TargetC - 12)), clamped to
   # [55 .. preset]. Going down (more fan) is applied at once; going up (quieter) by 1 C per 6 s at most.
@@ -707,7 +761,7 @@ while ($true) {
   Start-Sleep -Seconds $PollSeconds
 }
 } finally {
-  Set-CpuMax 100
+  Set-CpuMax $script:UserCpuMax; $script:PlanWritten = $script:UserCpuMax; Save-PlanState   # v1.13.0: the user's value back
   if ($DriverHasBridge) { Set-BridgeReg 'CpuBridgePause' 0 }   # v1.12.0: the driver keeps the window
   if ($boostOn) { try { & $Driver -BoostExit | Out-Null; Remove-Item $boostMark -EA SilentlyContinue; W ([ordered]@{ event = 'oc_boost_exit' }) } catch { } }
   $ox = Exit-Oc 'stop'; if ($ox) { W ([ordered]@{ event = 'oc_unforce'; reason = 'stop'; result = $ox }) }   # v1.7.0

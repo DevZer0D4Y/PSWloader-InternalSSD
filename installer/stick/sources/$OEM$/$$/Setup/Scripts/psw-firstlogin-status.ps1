@@ -9,7 +9,7 @@ $setupExe = "$env:SystemDrive\PSWSetup\PSWSetup.exe"
 $zipDir = 'C:\PSWloader\selfcheck\results'
 $issues = 'https://github.com/mr-Native/PSWloader/issues'
 $names = @{ Gpu = 'GPU driver'; Power = 'Power and fan driver'; Network = 'Ethernet driver'; WiFi = 'Wi-Fi driver'; Bluetooth = 'Bluetooth driver'
-            Storage = 'M.2 storage drivers'; Boot = 'Boot settings'; Cmos = 'Clock driver'; PowerButton = 'Power button'; Thermal = 'Fan and power manager'
+            Storage = 'M.2 storage drivers'; Boot = 'Boot settings'; Cmos = 'Clock driver'; Tpm = 'TPM 2.0'; NetMsi = 'Wi-Fi interrupts'; PowerButton = 'Power button'; Thermal = 'Fan and power manager'
             VCRedist = 'Visual C++ runtime'; SelfCheck = 'Support tool'; Tasks = 'Start tasks'; System = 'System settings'; PowerPlan = 'Power plan'
             Names = 'Device names'; Watermark = 'Desktop text'; BootMenu = 'Boot Manager shortcut'; Display = 'PSWloader Display'; Signing = 'Driver signing' }
 function Get-Name([string]$c) { if ($names.ContainsKey($c)) { $names[$c] } else { $c } }

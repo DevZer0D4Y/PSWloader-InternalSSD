@@ -29,15 +29,15 @@ int main(int argc, char **argv) {
             }
         }
         assert(found);
-        /* (2) the whitelist entry is exactly that DTD; the Dell 241.5 entry is not offered */
+        /* (2) the whitelist entry is exactly that DTD; the 241.5 entry counts too (stock 1440p setup, isHdmiModeStock) */
         assert(ps5_display_offered(&I, PS5_MODE_UGREEN1440P60) == 1);
-        assert(ps5_display_offered(&I, PS5_MODE_1440P60) == 0);
+        assert(ps5_display_offered(&I, PS5_MODE_1440P60) == 1);
         assert(ps5_display_offered(&I, PS5_MODE_1080P60) == 1);
         /* (3)/(4) policy 3 (largest area with replay): 2560x1440 with the replay, 1080p60 without */
         assert(ps5_display_select_largest(&I, 0, UG) == PS5_MODE_UGREEN1440P60);
         assert(ps5_display_select_largest(&I, 60, UG) == PS5_MODE_UGREEN1440P60);
         assert(ps5_display_select_largest(&I, 0, 0) == PS5_MODE_1080P60);
-        assert(ps5_display_select_largest(&I, 0, 1u << PS5_MODE_1440P60) == PS5_MODE_1080P60);
+        assert(ps5_display_select_largest(&I, 0, 1u << PS5_MODE_1440P60) == PS5_MODE_1440P60);
         /* policies 1/2 keep the native resolution first: the UGREEN prefers 1080p */
         assert(ps5_display_select(&I, 0, UG) == PS5_MODE_1080P60 && ps5_display_select(&I, 60, UG) == PS5_MODE_1080P60);
         /* r5.21 refresh=max: native 1080p has only 60 Hz -> fastest offered, 720p144 as before */

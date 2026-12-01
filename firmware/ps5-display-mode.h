@@ -137,4 +137,19 @@ uint32_t ps5_vtg0_vcount_init(const struct ps5_timing *t);
 int ps5_flava3_mode_for(enum ps5_mode_id id, struct ps5_flava3_mode *out);
 /* r5.13: base mode plus the manual-timing extension; manual=0 for every recipe except PS5_BRIDGE_MANUAL. */
 int ps5_flava3_modex_for(enum ps5_mode_id id, struct ps5_flava3_mode_x *out);
+
+/* ---- any timing (generic modes, GPU driver 0.7.216.1235+, ps5pwr 1.28+) ------------------------------------------
+ * The rules of PS5 Linux isHdmiModeValid: the bridge's stock setups (VIC 16 / 63 / 97, 2560x1440 at 241.5/241.7 MHz),
+ * the manual timing for every other non-CEA timing up to 297 MHz, and above that the 1440-line geometry path
+ * (0x7227 = 5 + stage-14 geometry, as 2560x1440@120 and 3440x1440@60/100). Other CEA timings are not driven. */
+uint8_t ps5_cea_vic_of(const struct ps5_timing *t);                 /* 0 = not a CEA timing PS5 Linux knows */
+/* the timing the pipe and the bridge drive for t: the manual and geometry recipes take +H/-V (isManualTiming) */
+void ps5_drive_timing(const struct ps5_timing *t, struct ps5_timing *drive);
+int ps5_flava3_modex_for_timing(const struct ps5_timing *t, struct ps5_flava3_mode_x *out);   /* 0 = the bridge can drive t */
+struct ps5_mode_candidate { struct ps5_timing t; uint16_t refresh_hz; uint8_t vic, preferred; };
+/* Every timing the monitor offers (its DTDs and the stock VICs it lists) that the bridge, the sink's TMDS limit and the
+ * DCN pipe (even width, pixel clock < 600 MHz, 32 MiB scanout) allow; duplicates removed. The DML check stays with the
+ * caller (floating point). preferred = 1 on the panel's native resolution at its highest refresh (without one: the
+ * largest area at its highest refresh). Returns the count (<= max). */
+unsigned ps5_edid_candidates(const struct ps5_edid_info *edid, struct ps5_mode_candidate *out, unsigned max);
 #endif

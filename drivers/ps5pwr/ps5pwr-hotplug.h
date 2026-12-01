@@ -123,6 +123,10 @@ struct ps5_hp {
     /* v1.13: last pick (PS5_HP_PICK), set by ps5_hp_process() for a different EDID; pick_new until the caller publishes */
     struct ps5_hp_pick pick;
     int pick_new;
+    /* v1.28: the current mode was programmed from a timing (generic mode of GPU driver 0.7.216.1235+); replays use these */
+    int generic;
+    struct ps5_timing gen_t;
+    struct ps5_flava3_mode_x gen_x;
 };
 
 /* supplied by the caller (driver: DbgPrintEx + ring; host test: buffer) */
@@ -168,4 +172,10 @@ void ps5_hp_pick_from_edid(const uint8_t *edid, unsigned bytes, uint32_t mask, s
 int ps5_hp_program_mode(struct ps5_hp *hp, const struct ps5_icc_io *io, struct ps5_hdmi_commands *packet, uint32_t mode_id,
                         ps5_hp_gate gate, void *ctx, unsigned stages[PS5_HP_MAX_STAGES], int results[PS5_HP_MAX_STAGES],
                         unsigned *n);
+/* v1.28: the same for any timing (generic modes): the recipe comes from ps5_flava3_modex_for_timing (rules of PS5 Linux
+ * isHdmiModeValid); FLAVA3 refuses a timing without a recipe (PS5_HP_NO_MODE), VERDE takes any. On success the timing is
+ * the current mode of later replays. */
+int ps5_hp_program_timing(struct ps5_hp *hp, const struct ps5_icc_io *io, struct ps5_hdmi_commands *packet,
+                          const struct ps5_timing *t, ps5_hp_gate gate, void *ctx, unsigned stages[PS5_HP_MAX_STAGES],
+                          int results[PS5_HP_MAX_STAGES], unsigned *n);
 #endif

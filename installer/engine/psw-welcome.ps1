@@ -1,4 +1,4 @@
-# psw-welcome.ps1 v1.9 (PSWloader v1.3; v1.9: the welcome starts with a highlighted note: Secure Boot, TPM 2.0 and CKS-signed drivers, why most anti-cheat games still refuse them and how Buy Me a Coffee can help, without a guarantee; v1.8: before the windows a silent health check with troubleshooting in the background (task PSWloader Fix), a window only when something is left or a restart finishes a repair; v1.7: "Buy me a coffee" no longer closes the window; v1.6: frameless window, Dashboard cards; v1.5: What's new cards without icons (blue bar), banner colours; v1.4: "What's new" as cards with icons, the announced features, Release notes button; v1.3: also "What's new in v1.2" after an update, same look and size; v1.2: WPF;
+# psw-welcome.ps1 v1.11 (PSWloader v1.3.1; v1.11: a version without its own news (a hotfix such as v1.3.1, or a pre-release) shows one card "Hotfixes for v1.3 - See Release Notes.", and Release notes always opens the release page of the installed version; v1.10: the version comes from the installed version.json (no fixed version any more); a pre-release (e.g. v1.3.1-beta) shows one card "Pre-Release Hotfixes - See Release Notes" and the Release notes button opens its release page; v1.9: the welcome starts with a highlighted note: Secure Boot, TPM 2.0 and CKS-signed drivers, why most anti-cheat games still refuse them and how Buy Me a Coffee can help, without a guarantee; v1.8: before the windows a silent health check with troubleshooting in the background (task PSWloader Fix), a window only when something is left or a restart finishes a repair; v1.7: "Buy me a coffee" no longer closes the window; v1.6: frameless window, Dashboard cards; v1.5: What's new cards without icons (blue bar), banner colours; v1.4: "What's new" as cards with icons, the announced features, Release notes button; v1.3: also "What's new in v1.2" after an update, same look and size; v1.2: WPF;
 # v1.1: QR code; v1.0: plain window) - one-time windows after a new installation or an update.
 # Started by the logon task "PSWloader Welcome" (PSWSetup on a new installation: -Welcome; the updater: -Welcome -WhatsNew).
 # It waits for the first sign-in after the restart that follows the installation/update (the boot must be newer than -After),
@@ -9,9 +9,12 @@
 # When nothing is due any more the task removes itself. -Preview <png> [-Page Welcome|WhatsNew] renders a page into a picture.
 param([long]$After = 0, [switch]$Welcome, [switch]$WhatsNew, [string]$Preview = '', [ValidateSet('Welcome', 'WhatsNew')][string]$Page = 'Welcome', [switch]$Show)   # -Show: the -Page once, no marks (Dashboard)
 $ErrorActionPreference = 'Stop'
-$Version = 'v1.2.2'
+$Version = 'v1.3'   # v1.10: fallback only - the installed version (version.json, written by the installer and the updater) wins
+try { $vjNow = Get-Content "$env:ProgramData\PSWloader\version.json" -Raw -ErrorAction Stop | ConvertFrom-Json; if ($vjNow.version) { $Version = [string]$vjNow.version } } catch { }
+$PreRelease = $Version -match '-'                   # v1.10: v1.3.1-beta and the like
 $Url = 'https://buymeacoffee.com/mrnative'
 $NotesUrl = 'https://github.com/mr-Native/PSWloader/releases'
+$NotesUrl = "$NotesUrl/tag/$Version"   # v1.11: the installed version's own release notes
 $key = 'HKLM:\SOFTWARE\PSWloader'
 $mark = "$env:ProgramData\PSWloader\welcome-shown.txt"
 $task = 'PSWloader Welcome'
@@ -201,13 +204,17 @@ function Get-NewsQueue {
     } catch { }
   }
   $pn = Parse-PswVer $prev
-  if (-not $prev -or $pn -eq 0) { return @($Version) }
+  if ($PreRelease -or -not $prev -or $pn -eq 0) { return @($Version) }
   $q = @($NewsOrder | Where-Object { $n = Parse-PswVer $_; $n -gt $pn -and $n -le (Parse-PswVer $Version) })
   if (-not $q.Count) { return @($Version) }
   return $q
 }
 function Build-NewsXaml([string]$Ver, [string]$NextVer = '') {
-  $items = $NewsByVer[$Ver]; if (-not $items) { $items = $NewsByVer[$Version] }
+  $items = $NewsByVer[$Ver]
+  if ($PreRelease -or -not $items) {   # v1.11: hotfix or pre-release without own news
+    $base = if ($Ver -match '^(v\d+\.\d+)') { $Matches[1] } else { $Ver }
+    $items = @(, @([char]0xE946, "Hotfixes for $base", 'See Release Notes.'))
+  }
   $cols = if ($items.Count -eq 1) { 1 } else { 2 }
   $cards = ($items | ForEach-Object {   # v1.5: no icons - a thin PSWloader-blue bar on the left of each card
     @"

@@ -45,6 +45,7 @@ Get-ChildItem -Path $UpdateLogDir -Filter 'PSWUpdate-*.log' -ErrorAction Silentl
     Remove-Item -Force -ErrorAction SilentlyContinue
 
 $script:Warnings = 0
+$script:WarnList = New-Object System.Collections.Generic.List[string]
 $script:Errors = 0
 $script:DriversInstalled = 0
 $script:DriversUpToDate = 0
@@ -105,7 +106,7 @@ function Write-Log {
 
 function LogInfo([string]$m) { Write-Log 'INFO' $m }
 function LogOk([string]$m)   { Write-Log 'OK' $m }
-function LogWarn([string]$m) { $script:Warnings++; Write-Log 'WARN' $m }
+function LogWarn([string]$m) { $script:Warnings++; $script:WarnList.Add($m.Trim()); Write-Log 'WARN' $m }   # v1.3.1: the list goes to the result dialog
 # v1.2: the EFI system partition. A system whose ESP already has a drive letter made "mountvol X: /S" fail ("The parameter is
 # incorrect" in the updater window) - the firmware was then never placed on the ESP. Use the existing letter (and
 # never remove it), else mount it on a free letter as before. Returns @{ Root = 'S:'; Temp = $true } or $null.
@@ -127,10 +128,13 @@ function LogErr([string]$m)  { $script:Errors++; Write-Log 'ERROR' $m }
 
 function Save-Result([string]$Status, [string]$TargetVer) {
     Set-Content -Path $ResultFile -Value "$Status|$TargetVer|$LogFile" -Encoding UTF8
+    # v1.3.1: the warnings themselves (first lines) for PSWUpdater.exe's result dialog
+    try { Set-Content -Path (Join-Path $UpdateLogDir 'last-warnings.txt') -Value @($script:WarnList | Select-Object -First 3) -Encoding UTF8 } catch { }
 }
 
 # Read target version from payload\version.json
 $TargetVersion = 'unknown'
+$MinInstalled = ''   # v1.3.1: oldest installed version this package updates (v1.3 needed a new installation: Secure Boot + CKS)
 $MinFirmware = ''   # v1.1: firmware revision this release needs (PSWUpdateCheck warns at sign-in when an older one runs)
 $VersionJsonPath = Join-Path $PayloadDir 'version.json'
 if (Test-Path $VersionJsonPath) {
@@ -138,6 +142,7 @@ if (Test-Path $VersionJsonPath) {
         $vj = Get-Content -Path $VersionJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($vj.version) { $TargetVersion = [string]$vj.version }
         if ($vj.minFirmware) { $MinFirmware = [string]$vj.minFirmware }
+        if ($vj.minInstalled) { $MinInstalled = [string]$vj.minInstalled }
     } catch {
         LogWarn "Could not parse payload\version.json: $_"
     }
@@ -185,6 +190,18 @@ if ($null -ne $VerCmp -and $VerCmp -lt 0) {
     LogErr "Get the current updater from https://github.com/mr-Native/PSWloader/releases"
     Save-Result 'BLOCKED' $TargetVersion
     exit 3
+}
+
+# 1b. v1.3.1: the package is built on v1.3 and updates v1.3 installations only; an older (or untracked) installation keeps
+#     everything and is told to install anew - its Windows has no Secure Boot/CKS setup that v1.3 drivers rely on.
+if ($MinInstalled) {
+    $BaseCmp = Compare-PswVersion $PrevVersion $MinInstalled
+    if ($null -eq $BaseCmp -or $BaseCmp -lt 0) {
+        LogErr "This updater updates PSWloader $MinInstalled or newer; installed is $PrevVersion. Nothing was changed."
+        LogErr "Install PSWloader $TargetVersion anew with the install files from https://github.com/mr-Native/PSWloader/releases"
+        Save-Result 'BLOCKED' $TargetVersion
+        exit 3
+    }
 }
 
 Progress 3 'Checking the installation'
@@ -258,7 +275,7 @@ try {
                 }
             } finally { Dismount-Esp $esp }
         }
-        if (-not $found) { $script:Warnings++; LogWarn "GPU: no console VBIOS found - start Windows once with PSWloader, then run the updater again" }
+        if (-not $found) { LogWarn "GPU: no console VBIOS found - start Windows once with PSWloader, then run the updater again" }
     } else { LogInfo "GPU: console VBIOS present ($vbDst)" }
     $cs = 'HKLM:\SYSTEM\CurrentControlSet'
     $regs = @(
@@ -280,7 +297,7 @@ try {
     [Environment]::SetEnvironmentVariable('DXVK_CONFIG', 'd3d11.cachedDynamicResources=a', 'Machine')
     LogOk "GPU: driver settings set (DefaultsV2, DesktopRouter, AppRouter, TDR) as by PSWSetup"
 } catch {
-    $script:Warnings++; LogWarn "GPU: could not prepare the driver prerequisites: $_"
+    LogWarn "GPU: could not prepare the driver prerequisites: $_"
 }
 
 Progress 16 'Installing the Visual C++ runtime'
@@ -351,8 +368,7 @@ if (Test-Path $DriversDir) {
         # v1.1: at most 5 minutes per package - a display driver swap can keep pnputil busy; the package is in the driver
         # store by then and Windows finishes it at the next start
         if (-not $p.WaitForExit(300000)) {
-            $script:Warnings++
-            LogWarn "  Driver $rel`: pnputil did not finish in 5 minutes - the update goes on, Windows completes the driver at the next start"
+            LogInfo "  Driver $rel`: pnputil did not finish in 5 minutes - the update goes on, Windows completes the driver at the next start"
             continue
         }
         $out = ''
@@ -368,17 +384,17 @@ if (Test-Path $DriversDir) {
                 if ($img) {
                     $script:DriversInstalled++
                     LogOk "  Driver $rel staged; the service loads it at the next start ($img) - no device restart now"
-                } else { $script:Warnings++; LogWarn "  Driver $rel staged, but its file was not found in the driver store - ps5pwr stays on the old version" }
+                } else { LogWarn "  Driver $rel staged, but its file was not found in the driver store - ps5pwr stays on the old version" }
             }
             foreach ($d in $pwrUnbound) {
                 if (Set-ReinstallAtBoot $d.InstanceId) { LogOk "  $($d.InstanceId): ps5pwr put in at the next start (no live Salina restart now)" }
-                else { $script:Warnings++; LogWarn "  $($d.InstanceId): could not set the reinstall flag for ps5pwr" }
+                else { LogWarn "  $($d.InstanceId): could not set the reinstall flag for ps5pwr" }
                 if (-not $pwrDevs.Count) { $script:DriversInstalled++ }
             }
         } elseif (($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010 -or $p.ExitCode -eq 259) -and $gpuDevs.Count) {
             foreach ($d in $gpuDevs) {
                 if (Set-ReinstallAtBoot $d.InstanceId) { LogOk "  $($d.InstanceId): GPU driver put in at the next start (no display restart now)" }
-                else { $script:Warnings++; LogWarn "  $($d.InstanceId): could not set the reinstall flag - the GPU stays on the old driver" }
+                else { LogWarn "  $($d.InstanceId): could not set the reinstall flag - the GPU stays on the old driver" }
             }
             $script:DriversInstalled++
             LogOk "  Driver $rel staged; it is installed at the next start"
@@ -630,6 +646,17 @@ try {
     if (Test-Path $bmSrc) { Copy-Item -Path $bmSrc -Destination (Join-Path $DataDir 'psw-uefi-bootmanager.ps1') -Force }
 } catch { LogWarn "Icons: $_" }
 
+# 5j. v1.3.1: the GPU driver offers every mode the monitor supports and prefers its native resolution at the highest refresh.
+#     Windows keeps the mode it saved per monitor - under v1.3 that was the only mode it had (often 1920x1080@60). Once, on the
+#     update from an older version, the saved display configuration is reset so Windows takes the preferred mode at the next
+#     start (it rebuilds the keys; a single PS5 display loses nothing else).
+if ($null -ne (Compare-PswVersion $PrevVersion 'v1.3.1-beta') -and (Compare-PswVersion $PrevVersion 'v1.3.1-beta') -lt 0) {   # once: not again from the beta to v1.3.1
+    foreach ($k in 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration', 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Connectivity') {
+        try { if (Test-Path -LiteralPath $k) { Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction Stop; LogOk "Saved display configuration reset ($(Split-Path -Leaf $k)) - Windows picks the preferred mode at the next start" } }
+        catch { LogWarn "Saved display configuration ($(Split-Path -Leaf $k)) not reset: $_ - choose the resolution in Windows Settings" }
+    }
+}
+
 # 5h. v1.2 (in-place updates from v0.4, v0.5, v1.0 or v1.1 must end with everything a new installation has):
 #     the updater carries PSWSetup's engine with the non-driver parts of its payload (setup\, built by assemble) and runs the
 #     components the steps above do not cover. Each component checks itself first and only installs what is missing or older
@@ -640,11 +667,15 @@ if (Test-Path $SetupEngine) {
     Progress 86 'Bringing all PSWloader components up to date'
     LogInfo "Running PSWSetup components from $SetupRoot ..."
     try {
-        $comps = 'Boot,SelfCheck,PowerButton,Cmos,Names,System,PowerPlan,Thermal,Tasks,Watermark,BootMenu,Dashboard,Signing'
+        $comps = 'Boot,SelfCheck,PowerButton,Cmos,Tpm,NetMsi,Names,System,PowerPlan,Thermal,Tasks,Watermark,BootMenu,Dashboard,Signing'
         $sp = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Wait -PassThru -WindowStyle Hidden `
             -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$SetupEngine`" -Mode Install -Root `"$SetupRoot`" -Components $comps -NoRestart"
         if ($sp.ExitCode -in 0, 3010) { LogOk "PSWSetup components up to date (exit $($sp.ExitCode))" }
-        else { LogWarn "PSWSetup components finished with exit $($sp.ExitCode) - see C:\PSWSetup\logs and C:\ProgramData\PSWloader\setup-result.json" }
+        else {   # v1.3.1: name the components that failed (setup-result.json), not only the exit code
+            $failed = ''
+            try { $sr = Get-Content -LiteralPath "$DataDir\setup-result.json" -Raw -ErrorAction Stop | ConvertFrom-Json
+                  if ($sr.failed) { $failed = ' (' + ((@($sr.failed.PSObject.Properties) | ForEach-Object { "$($_.Name): $($_.Value)" }) -join '; ') + ')' } } catch { }
+            LogWarn "PSWSetup components finished with exit $($sp.ExitCode)$failed - see C:\PSWSetup\logs" }
     } catch { LogWarn "PSWSetup components could not run: $_" }
 } else { LogInfo 'No setup\ folder in this package - PSWSetup components skipped' }
 
@@ -824,13 +855,13 @@ if ($script:Errors -gt 0) {
     Progress 100 'Update failed'
     exit 2
 } elseif ($script:Warnings -gt 0) {
-    LogWarn "Update completed with $($script:Warnings) warning(s). See $LogFile"
+    Write-Log 'WARN' "Update completed with $($script:Warnings) warning(s). See $LogFile"
     Save-Result 'WARN' $TargetVersion
-    Progress 100 'Update finished with warnings'
+    Progress 100 'Update installed - restart to apply the changes'
     exit 1
 } else {
     LogOk "Update to $TargetVersion completed successfully!"
     Save-Result 'OK' $TargetVersion
-    Progress 100 'Update finished'
+    Progress 100 'Update installed - restart to apply the changes'
     exit 0
 }

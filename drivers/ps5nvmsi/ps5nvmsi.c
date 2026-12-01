@@ -1,4 +1,8 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * ps5nvmsi.c v0.9.0 (network controllers behind the proxy, e.g. MediaTek Wi-Fi: their third-party drivers need real
+ * interrupts - the HAL message goes onto the REAL MSI capability (MSI-X only if the function has no MSI), memory decode and
+ * bus master are mirrored from the shadow, no NVMe quiescence; a refused arm passes the device through unchanged.
+ * NVMe keeps the v0.8.9 path exactly.)
  * ps5nvmsi.c v0.8.9 (the proxy function comes from the device itself, any NVMe brand and slot position on
  * bus 0x40 as in PS5 Linux) - way (b1) for the internal M.2 under Windows: WDM lower filter between
  * stornvme (FDO) and pci.sys (PDO) of the M.2 NVMe (reference: SanDisk 15B7:5063 at the Sony proxy position 0x40:02.5, ARI 0x15).
@@ -84,6 +88,8 @@
 #define PROXY_BUS 0x40
 #define PROXY_DEVFN 0x15                      /* device 2, function 5 = ARI function 0x15 */
 #define NVME_CLASS_CODE 0x010802U             /* PCI Mass Storage / Non-Volatile Memory / NVM Express */
+#define NET_BASE_CLASS 0x02U                  /* v0.9.0: PCI network controllers (Wi-Fi, Ethernet) - generic MSI path */
+#define GENERIC_BAR0_MAX 0x1000000U           /* v0.9.0: BAR0 limit of a generic function (16 MiB) */
 #define BAR0_SIZE 0x4000U
 #define BAR0_MAX_SIZE 0x100000U
 #define MAX_ENTRIES 256U                      /* supports any NVMe SSD up to 256 MSI-X entries */
@@ -95,6 +101,7 @@ static CHAR gLog[LOG_LINES][LOG_CHARS];
 static ULONG gLogNext, gLogCount;
 static KSPIN_LOCK gLogLock;
 static WCHAR gParamPath[256];
+static FAST_MUTEX gFlushLock;                 /* v0.9.0: two devices (NVMe + network) can start in parallel */
 /* v0.8.2: all LOGP formats were checked once with __attribute__((format(printf,1,2))) (-Wno-error=format): only
  * benign %u/%x-vs-ULONG width notes remain (LLP64, same size); the one real mismatch (DriverEntry) is fixed. */
 static VOID Ps5Log (PCSTR Fmt, ...)
@@ -116,6 +123,7 @@ static VOID Ps5LogFlush (NTSTATUS Final, NTSTATUS Lower)      /* PASSIVE only (S
   static CHAR Copy[LOG_LINES][LOG_CHARS];
   ULONG N, First, Pos = 0; KIRQL Irql;
   if (gParamPath[0] == 0 || KeGetCurrentIrql () != PASSIVE_LEVEL) return;
+  ExAcquireFastMutex (&gFlushLock);
   KeAcquireSpinLock (&gLogLock, &Irql);
   N = gLogCount; First = (gLogNext + LOG_LINES - gLogCount) % LOG_LINES;
   for (ULONG I = 0; I < N; I++) RtlCopyMemory (Copy[I], gLog[(First + I) % LOG_LINES], LOG_CHARS);
@@ -133,6 +141,7 @@ static VOID Ps5LogFlush (NTSTATUS Final, NTSTATUS Lower)      /* PASSIVE only (S
   RtlWriteRegistryValue (RTL_REGISTRY_ABSOLUTE, gParamPath, L"LastLog", REG_MULTI_SZ, Multi, Pos * sizeof (WCHAR));
   RtlWriteRegistryValue (RTL_REGISTRY_ABSOLUTE, gParamPath, L"LastStartStatus", REG_DWORD, &St, sizeof (St));
   RtlWriteRegistryValue (RTL_REGISTRY_ABSOLUTE, gParamPath, L"LastLowerStartStatus", REG_DWORD, &Lo, sizeof (Lo));
+  ExReleaseFastMutex (&gFlushLock);
 }
 
 static __inline ULONGLONG RdMsr (ULONG Register)
@@ -165,6 +174,7 @@ typedef struct _FDX {
   KSPIN_LOCK StateLock;                       /* re-arm vs restore/unmap (order: StateLock, then SfcLock) */
   ULONG ArmAddr, ArmData;                     /* what entry 0 must hold while armed */
   BOOLEAN UseMsi, Msi64;                      /* v0.8: real MSI capability instead of MSI-X (MsiUseMsi=1) */
+  BOOLEAN Generic;                            /* v0.9.0: network controller - generic path (no NVMe gate, MSI first) */
   ULONG MsiCap, SnapMsiLo, SnapMsiHi;
   USHORT SnapMsiCtl, SnapMsiData;
   ULONG PcieCap;                              /* v0.8.4: real PCIe capability (0xC0 on the SanDisk) */
@@ -239,7 +249,7 @@ static VOID TakeSnapshot (PFDX F)
 {
   PUCHAR E = F->Bar0 + F->TableOff;
   F->Snap.Cmd = RealRead16 (F, 4);
-  F->Snap.MsixCtl = RealRead16 (F, F->MsixCap + 2);
+  F->Snap.MsixCtl = F->MsixCap ? RealRead16 (F, F->MsixCap + 2) : 0;
   if (F->PcieCap) F->SnapDevCtl = RealRead16 (F, F->PcieCap + 8);
   if (F->UseMsi) {
     F->SnapMsiCtl = RealRead16 (F, F->MsiCap + 2); F->SnapMsiLo = RealRead32 (F, F->MsiCap + 4);
@@ -262,8 +272,10 @@ static BOOLEAN Restore (PFDX F)
     RealWrite16 (F, MSI_DATA_REG (F), F->SnapMsiData);
     if ((RealRead16 (F, F->MsiCap + 2) & 0x71) != (F->SnapMsiCtl & 0x71) || RealRead32 (F, F->MsiCap + 4) != F->SnapMsiLo) Ok = FALSE;
   }
-  RealWrite16 (F, F->MsixCap + 2, F->Snap.MsixCtl);
-  if ((RealRead16 (F, F->MsixCap + 2) & 0xC7FF) != (F->Snap.MsixCtl & 0xC7FF)) Ok = FALSE;
+  if (F->MsixCap) {
+    RealWrite16 (F, F->MsixCap + 2, F->Snap.MsixCtl);
+    if ((RealRead16 (F, F->MsixCap + 2) & 0xC7FF) != (F->Snap.MsixCtl & 0xC7FF)) Ok = FALSE;
+  }
   for (ULONG I = 0; I < F->Entries; I++) {
     WRITE_REGISTER_ULONG ((PULONG)(E + I * 16 + 12), 1);                          /* masked while it changes */
     for (ULONG D = 0; D < 3; D++) WRITE_REGISTER_ULONG ((PULONG)(E + I * 16 + D * 4), F->Snap.Table[I * 4 + D]);
@@ -369,7 +381,7 @@ static NTSTATUS HalMessage (PFDX F, ULONG Vector, PULONG Addr, PULONG Data)
 
 /* ---------- resources: full lists, same shape, raw BAR vs translated mapping ---------- */
 typedef struct _RES { PHYSICAL_ADDRESS BarT; ULONG BarLen; ULONG Vector; KAFFINITY Aff; USHORT Group; } RES;
-static NTSTATUS PairResources (PCM_RESOURCE_LIST Raw, PCM_RESOURCE_LIST Tr, ULONGLONG RealBar, RES *Out)
+static NTSTATUS PairResources (PCM_RESOURCE_LIST Raw, PCM_RESOURCE_LIST Tr, ULONGLONG RealBar, ULONG BarMax, RES *Out)
 {
   ULONG Mem = 0, Msg = 0;
   /* v0.8.3: every descriptor and every refusal reason into the log (LastLog) */
@@ -395,7 +407,7 @@ static NTSTATUS PairResources (PCM_RESOURCE_LIST Raw, PCM_RESOURCE_LIST Tr, ULON
       if (R->Type == CmResourceTypeDevicePrivate && T->Type == CmResourceTypeDevicePrivate) continue;
       if (R->Type != T->Type) { LOGP ("res: shape differs at %lu\n", I); return STATUS_DEVICE_CONFIGURATION_ERROR; }   /* not the same shape */
       if (R->Type == CmResourceTypeMemory && (ULONGLONG)R->u.Memory.Start.QuadPart == RealBar) {
-        if (R->u.Memory.Length < BAR0_SIZE || R->u.Memory.Length > BAR0_MAX_SIZE || T->u.Memory.Length != R->u.Memory.Length ||
+        if (R->u.Memory.Length < BAR0_SIZE || R->u.Memory.Length > BarMax || T->u.Memory.Length != R->u.Memory.Length ||
             T->u.Memory.Start.QuadPart != R->u.Memory.Start.QuadPart) { LOGP ("res: BAR0 length/translation refused\n"); return STATUS_DEVICE_CONFIGURATION_ERROR; }
         Out->BarT = T->u.Memory.Start; Out->BarLen = T->u.Memory.Length; Mem++;
       }
@@ -445,7 +457,7 @@ static NTSTATUS ApplyArm (PFDX F)
     RealWrite16 (F, 4, (USHORT)(F->ArmCmd | 0x400));                              /* INTx disable */
     RealWrite16 (F, F->MsiCap + 2, (USHORT)((Mc & ~0x70) | 1));                   /* MSI on, 1 message */
     if ((RealRead16 (F, 4) & 0x406) != 0x406 || (RealRead16 (F, F->MsiCap + 2) & 0x71) != 1 ||
-        (RealRead16 (F, F->MsixCap + 2) & 0x8000)) FAIL ("MSI enable readback");
+        (F->MsixCap && (RealRead16 (F, F->MsixCap + 2) & 0x8000))) FAIL ("MSI enable readback");
     return STATUS_SUCCESS;
   }
   USHORT Cur = RealRead16 (F, F->MsixCap + 2);
@@ -478,15 +490,22 @@ static NTSTATUS Arm (PFDX F, PCM_RESOURCE_LIST Raw, PCM_RESOURCE_LIST Translated
   ULONG ShadowId = READ_REGISTER_ULONG ((PULONG)(F->Shadow + 0));
   ULONG RealId = RealRead32 (F, 0);
   ULONG RealClass = RealRead32 (F, 8) >> 8;
-  if (RealId == 0 || RealId == 0xFFFFFFFFU || RealId != ShadowId || RealClass != NVME_CLASS_CODE) {
+  F->Generic = (RealClass >> 16) == NET_BASE_CLASS;
+  if (RealId == 0 || RealId == 0xFFFFFFFFU || RealId != ShadowId || (RealClass != NVME_CLASS_CODE && !F->Generic)) {
     LOGP ("real id %08lx shadow %08lx class %06lx - refused\n", RealId, ShadowId, RealClass);
-    FAIL ("real identity / not NVMe");
+    FAIL ("real identity / not NVMe or a network controller");
   }
-  LOGP ("real NVMe %04lx:%04lx class %06lx rid %04lx\n", RealId & 0xFFFFU, RealId >> 16, RealClass, F->Rid);
+  LOGP ("real %s %04lx:%04lx class %06lx rid %04lx\n", F->Generic ? "network controller" : "NVMe", RealId & 0xFFFFU, RealId >> 16, RealClass, F->Rid);
   ULONG Bar0Lo = RealRead32 (F, 0x10), Bar0Hi = (Bar0Lo & 6) == 4 ? RealRead32 (F, 0x14) : 0;
   ULONGLONG RealBar = ((ULONGLONG)Bar0Hi << 32) | (Bar0Lo & ~0xFU);
-  if (!NT_SUCCESS (PairResources (Raw, Translated, RealBar, &Res))) FAIL ("resources (shape, BAR, single message)");
+  if (!NT_SUCCESS (PairResources (Raw, Translated, RealBar, F->Generic ? GENERIC_BAR0_MAX : BAR0_MAX_SIZE, &Res))) FAIL ("resources (shape, BAR, single message)");
   USHORT Cmd = RealRead16 (F, 4);
+  if (F->Generic && (Cmd & 6) != 6) {                      /* v0.9.0: pci.sys enabled the shadow; the real function follows it */
+    USHORT ShadowCmd = READ_REGISTER_USHORT ((PUSHORT)(F->Shadow + 4));
+    LOGP ("real command %04x, shadow command %04x\n", Cmd, ShadowCmd);
+    if ((ShadowCmd & 6) != 6) FAIL ("memory decode / bus master off in the shadow too");
+    Cmd = (USHORT)(Cmd | 6);                                /* written by ApplyArm (ArmCmd), restored on STOP/REMOVE */
+  }
   if ((Cmd & 6) != 6) FAIL ("memory decode / bus master off");
   ULONG Cap = RealRead32 (F, 0x34) & 0xFC; F->MsixCap = 0;
   for (ULONG N = 0; N < 48 && Cap >= 0x40 && Cap <= 0xF4; N++) {
@@ -494,7 +513,7 @@ static NTSTATUS Arm (PFDX F, PCM_RESOURCE_LIST Raw, PCM_RESOURCE_LIST Translated
     if ((H & 0xFF) == 0x11) { F->MsixCap = Cap; break; }
     Cap = (H >> 8) & 0xFC;
   }
-  if (F->MsixCap == 0) FAIL ("no real MSI-X capability");
+  if (F->MsixCap == 0 && !F->Generic) FAIL ("no real MSI-X capability");
   {                                                                                /* v0.8.4: PCIe device control, real vs shadow */
     ULONG C = RealRead32 (F, 0x34) & 0xFC; F->PcieCap = 0; F->ArmDevCtl = 0;
     for (ULONG N = 0; N < 48 && C >= 0x40 && C <= 0xF4; N++) { ULONG H = RealRead32 (F, C); if ((H & 0xFF) == 0x10) { F->PcieCap = C; break; } C = (H >> 8) & 0xFC; }
@@ -514,7 +533,7 @@ static NTSTATUS Arm (PFDX F, PCM_RESOURCE_LIST Raw, PCM_RESOURCE_LIST Translated
       if (F->ArmDevCtl) LOGP ("pcie: real DevCtl will be %04x (MPS %lu MRRS %lu)\n", F->ArmDevCtl, 128UL << ((F->ArmDevCtl >> 5) & 7), 128UL << ((F->ArmDevCtl >> 12) & 7));
     }
   }
-  F->UseMsi = gUseMsi != 0; F->MsiCap = 0;
+  F->UseMsi = F->Generic || gUseMsi != 0; F->MsiCap = 0;
   if (F->UseMsi) {                                                                 /* v0.8 */
     ULONG C = RealRead32 (F, 0x34) & 0xFC;
     for (ULONG N = 0; N < 48 && C >= 0x40 && C <= 0xF4; N++) {
@@ -522,34 +541,42 @@ static NTSTATUS Arm (PFDX F, PCM_RESOURCE_LIST Raw, PCM_RESOURCE_LIST Translated
       if ((H & 0xFF) == 0x05) { F->MsiCap = C; break; }
       C = (H >> 8) & 0xFC;
     }
-    if (F->MsiCap == 0) FAIL ("MsiUseMsi=1 but no real MSI capability");
+    if (F->MsiCap == 0 && F->Generic && F->MsixCap) F->UseMsi = FALSE;             /* v0.9.0: MSI-X when there is no MSI */
+    else if (F->MsiCap == 0) FAIL (F->Generic ? "no real MSI or MSI-X capability" : "MsiUseMsi=1 but no real MSI capability");
+  }
+  if (F->UseMsi) {
     USHORT Mc = RealRead16 (F, F->MsiCap + 2);
     F->Msi64 = (Mc & 0x80) != 0;
     if (Mc & 1) FAIL ("real MSI already enabled");
     LOGP ("MSI mode: cap @%x ctl %04x 64bit %u\n", F->MsiCap, Mc, (ULONG)F->Msi64);
   }
-  USHORT Ctl = RealRead16 (F, F->MsixCap + 2);
-  ULONG Tbl = RealRead32 (F, F->MsixCap + 4);
-  F->Entries = (Ctl & 0x7FF) + 1; F->TableOff = Tbl & ~7U;
-  if ((Ctl & 0x8000) != 0 || (Tbl & 7) != 0 || F->Entries > MAX_ENTRIES ||
-      (ULONGLONG)F->TableOff + (ULONGLONG)F->Entries * 16 > Res.BarLen) FAIL ("MSI-X geometry / already enabled");
+  USHORT Ctl = 0;
+  F->Entries = 0; F->TableOff = 0;
+  if (F->MsixCap) {                                                                /* v0.9.0: a generic MSI function may have none */
+    Ctl = RealRead16 (F, F->MsixCap + 2);
+    ULONG Tbl = RealRead32 (F, F->MsixCap + 4);
+    F->Entries = (Ctl & 0x7FF) + 1; F->TableOff = Tbl & ~7U;
+    if ((Ctl & 0x8000) != 0 || (Tbl & 7) != 0 || F->Entries > MAX_ENTRIES ||
+        (ULONGLONG)F->TableOff + (ULONGLONG)F->Entries * 16 > Res.BarLen) FAIL ("MSI-X geometry / already enabled");
+  }
   ULONG HalAddr = 0, HalData = 0;
   if (gDestKind == 2) {
     /* v0.7.1: the transient connect lets pci.sys write its stub table at BAR0+0 (vector control -> INTMS 0xC);
      * log INTMS/INTMC around it - harmless while CC.EN = 0 and with MSI-X on, but visible */
     PHYSICAL_ADDRESS Bp; Bp.QuadPart = (LONGLONG)RealBar;
-    PUCHAR B = (PUCHAR)MmMapIoSpaceEx (Bp, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);
+    PUCHAR B = F->Generic ? NULL : (PUCHAR)MmMapIoSpaceEx (Bp, PAGE_SIZE, PAGE_READONLY | PAGE_NOCACHE);   /* INTMS: NVMe only */
     ULONG Im0 = B ? READ_REGISTER_ULONG ((PULONG)(B + 0xC)) : 0xFFFFFFFFU;
     NTSTATUS Hs = HalMessage (F, Res.Vector, &HalAddr, &HalData);
     ULONG Im1 = B ? READ_REGISTER_ULONG ((PULONG)(B + 0xC)) : 0xFFFFFFFFU;
     if (B) MmUnmapIoSpace (B, PAGE_SIZE);
-    LOGP ("HAL message: INTMS before %08x after %08x\n", Im0, Im1);
+    if (!F->Generic) LOGP ("HAL message: INTMS before %08x after %08x\n", Im0, Im1);
     if (!NT_SUCCESS (Hs)) FAIL ("HAL message (kind 2)");
   }
   else if (!NT_SUCCESS (Destination (Res.Group, Res.Aff, &Dest))) FAIL ("destination");
   F->Bar0 = (PUCHAR)MmMapIoSpaceEx (Res.BarT, Res.BarLen, PAGE_READWRITE | PAGE_NOCACHE);
   if (F->Bar0 == NULL) FAIL ("BAR0 map");
   F->Bar0Size = Res.BarLen;
+  if (!F->Generic) {                                         /* v0.9.0: the NVMe quiescence gate, unchanged */
   /* quiescence gate (v0.3): CC.EN must be 0 - then no queue exists that could raise vector 0 before stornvme connects */
   ULONG Cc = READ_REGISTER_ULONG ((PULONG)(F->Bar0 + 0x14)), Csts = READ_REGISTER_ULONG ((PULONG)(F->Bar0 + 0x1C));
   LOGP ("controller CC %08x CSTS %08x at START\n", Cc, Csts);
@@ -572,6 +599,7 @@ static NTSTATUS Arm (PFDX F, PCM_RESOURCE_LIST Raw, PCM_RESOURCE_LIST Translated
   }
   if (Csts == 0xFFFFFFFFU || (Csts & 1)) FAIL ("CSTS.RDY still 1 with CC.EN=0 - controller not quiescent");
   if (READ_REGISTER_ULONG ((PULONG)(F->Bar0 + 0x14)) & 1) FAIL ("CC.EN reads 1 after the disable write");
+  }
   TakeSnapshot (F);
   F->ArmAddr = gDestKind == 2 ? HalAddr : gAddrTemplate | (Dest << 12);
   F->ArmData = gDestKind == 2 ? HalData : gDataTemplate | (Res.Vector & 0xFF);
@@ -579,7 +607,8 @@ static NTSTATUS Arm (PFDX F, PCM_RESOURCE_LIST Raw, PCM_RESOURCE_LIST Translated
   NTSTATUS S = ApplyArm (F);
   if (!NT_SUCCESS (S)) return S;
   F->Armed = TRUE;
-  LOGP ("armed rid %x vec %x aff %Ix dest %x addr %08x data %08x n %u\n", F->Rid, Res.Vector, Res.Aff, Dest, F->ArmAddr, F->ArmData, F->Entries);
+  LOGP ("armed rid %x vec %x aff %Ix dest %x addr %08x data %08x n %u %s\n", F->Rid, Res.Vector, Res.Aff, Dest, F->ArmAddr, F->ArmData, F->Entries,
+        F->UseMsi ? "MSI" : "MSI-X");
   return STATUS_SUCCESS;
 }
 
@@ -797,7 +826,12 @@ static NTSTATUS DispatchPnp (PDEVICE_OBJECT D, PIRP Irp)
         S = MapPages (F);
         if (!NT_SUCCESS (S)) LOGP ("START: ECAM map failed %08x\n", S);
         if (NT_SUCCESS (S)) S = Arm (F, Sp->Parameters.StartDevice.AllocatedResources, Sp->Parameters.StartDevice.AllocatedResourcesTranslated);
-        if (!NT_SUCCESS (S)) { DisarmAll (F, FALSE); S = STATUS_DEVICE_CONFIGURATION_ERROR; }
+        if (!NT_SUCCESS (S)) {
+          DisarmAll (F, FALSE);
+          /* v0.9.0: a network controller whose arm was refused starts as it would without this filter (restored) */
+          if (F->Generic && !F->Touched) { LOGP ("START: network controller not armed - passthrough\n"); S = Lower; }
+          else S = STATUS_DEVICE_CONFIGURATION_ERROR;
+        }
       }
     }
     LOGP ("START result %08x (lower %08x)\n", S, Lower);
@@ -900,6 +934,7 @@ NTSTATUS DriverEntry (PDRIVER_OBJECT Drv, PUNICODE_STRING RegPath)
   }
   WCHAR Path[256];
   KeInitializeSpinLock (&gLogLock);
+  ExInitializeFastMutex (&gFlushLock);
   gFormatOk = FALSE;
   if (NT_SUCCESS (RtlStringCbPrintfW (Path, sizeof (Path), L"%wZ\\Parameters", RegPath)) &&
       (RtlStringCbCopyW (gParamPath, sizeof (gParamPath), Path), TRUE) &&
@@ -919,7 +954,7 @@ NTSTATUS DriverEntry (PDRIVER_OBJECT Drv, PUNICODE_STRING RegPath)
     if (gFormatOk) RtlQueryRegistryValues (RTL_REGISTRY_ABSOLUTE, Path, Q3, NULL, NULL);
     if (gDevCtlMode > 2) gDevCtlMode = 0;
   }
-  LOGP ("v0.8.4 msi-mode %lu, format %s (addr %08lx data %08lx kind %lu)\n", gUseMsi, gFormatOk ? "ok" : "MISSING/INCONSISTENT - will not arm", gAddrTemplate, gDataTemplate, gDestKind);
+  LOGP ("v0.9.0 msi-mode %lu, format %s (addr %08lx data %08lx kind %lu)\n", gUseMsi, gFormatOk ? "ok" : "MISSING/INCONSISTENT - will not arm", gAddrTemplate, gDataTemplate, gDestKind);
   for (ULONG I = 0; I <= IRP_MJ_MAXIMUM_FUNCTION; I++) Drv->MajorFunction[I] = PassThrough;
   Drv->MajorFunction[IRP_MJ_PNP] = DispatchPnp;
   Drv->MajorFunction[IRP_MJ_POWER] = DispatchPower;

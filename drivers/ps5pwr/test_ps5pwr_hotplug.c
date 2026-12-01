@@ -683,6 +683,43 @@ static void test_verde_modes(void)
     CHECK(ps5_hp_program_mode(&HP, &IO, &PKT, PS5_MODE_COUNT, 0, 0, st, res, &n) == PS5_HP_NO_MODE);
 }
 
+/* v1.28: a timing programs exactly the packets of its whitelist mode (FLAVA3), the replay repeats them; a timing outside
+ * the recipes is refused on FLAVA3; a new non-whitelist timing (2560x1440@50, manual) programs and replays */
+static void test_program_timing(void)
+{
+    unsigned st[PS5_HP_MAX_STAGES], n, ref_n, n2; int res[PS5_HP_MAX_STAGES];
+    static uint8_t ref[64][0x7e4]; static unsigned ref_len[64];
+    for (unsigned id = 0; id < PS5_MODE_COUNT; id++) {
+        if (!(PS5_HP_PICK_MASK & (1u << id))) continue;
+        mock_reset(); hp_setup(PS5_HP_REPLAY_BOOT, 0);
+        CHECK(ps5_hp_program_mode(&HP, &IO, &PKT, id, 0, 0, st, res, &n) == 0);
+        ref_n = M.submits; memcpy(ref, M.sub, sizeof ref); memcpy(ref_len, M.sub_len, sizeof ref_len);
+        mock_reset(); hp_setup(PS5_HP_REPLAY_BOOT, 0);
+        CHECK(ps5_hp_program_timing(&HP, &IO, &PKT, &ps5_display_modes[id].t, 0, 0, st, res, &n2) == 0 && n2 == n);
+        int same = M.submits == ref_n;
+        for (unsigned i = 0; same && i < ref_n; i++) same = M.sub_len[i] == ref_len[i] && !memcmp(M.sub[i], ref[i], ref_len[i]);
+        if (!same) printf("  mode %u: timing packets differ from the mode-id packets\n", id);
+        CHECK(same && HP.generic == 1 && HP.source == PS5_HP_SRC_PROGRAM);
+    }
+    {   /* 2560x1440@50 (256.25 MHz, manual timing): programs, then the replay sends the same packets */
+        struct ps5_timing t = { 256250, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1884, 1, 0 };
+        mock_reset(); hp_setup(PS5_HP_REPLAY_BOOT, 0);
+        CHECK(ps5_hp_program_timing(&HP, &IO, &PKT, &t, 0, 0, st, res, &n) == 0 && n == 14 && HP.gen_x.manual == 1);
+        unsigned pn = M.submits; static uint8_t prog[24][0x7e4]; unsigned plen[24];
+        for (unsigned i = 0; i < pn && i < 24; i++) { memcpy(prog[i], M.sub[i], M.sub_len[i]); plen[i] = M.sub_len[i]; }
+        M.submits = 0;
+        CHECK(ps5_hp_replay(&HP, &IO, &PKT, 0, 0) == 0 && M.submits == pn);
+        for (unsigned i = 0; i < pn && i < 24; i++) CHECK(M.sub_len[i] == plen[i] && memcmp(M.sub[i], prog[i], plen[i]) == 0);
+    }
+    {   /* a CEA timing PS5 Linux does not drive (720p60, VIC 4) is refused on FLAVA3, taken on VERDE */
+        struct ps5_timing t = { 74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750, 1, 1 };
+        mock_reset(); hp_setup(PS5_HP_REPLAY_BOOT, 0);
+        CHECK(ps5_hp_program_timing(&HP, &IO, &PKT, &t, 0, 0, st, res, &n) == PS5_HP_NO_MODE && M.submits == 0);
+        mock_reset(); verde_setup(PS5_HP_PICK);
+        CHECK(ps5_hp_program_timing(&HP, &IO, &PKT, &t, 0, 0, st, res, &n) == 0 && n == 9);
+    }
+}
+
 int main(int argc, char **argv)
 {
     verbose = argc > 1 && !strcmp(argv[1], "-v");
@@ -706,6 +743,7 @@ int main(int argc, char **argv)
         { "v1.13 program bridge for a mode id", test_program_mode },
         { "v1.18 VERDE replay (TV off/on, replug)", test_verde_replay },
         { "v1.18 VERDE modes (2560x1440, 3440, manual timing)", test_verde_modes },
+        { "v1.28 program bridge for a timing (generic modes)", test_program_timing },
     };
     for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
         int before = failures;

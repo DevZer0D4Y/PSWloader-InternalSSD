@@ -36,10 +36,16 @@ const struct ps5_mode_entry ps5_display_modes[PS5_MODE_COUNT] = {
 };
 
 /* ---- EDID ---------------------------------------------------------------------------- */
+/* The sink's sync polarity is not compared: the firmware drives the entry's own, PS5-Linux-proven timing and polarity,
+ * and HDMI sinks lock to either polarity (e.g. a 2560x1440 monitor that lists the CVT-RB timings as -H/+V). */
 static int same_timing(const struct ps5_timing *a, const struct ps5_timing *b) {
     return a->clock_khz == b->clock_khz && a->h == b->h && a->hs == b->hs && a->he == b->he &&
-           a->ht == b->ht && a->v == b->v && a->vs == b->vs && a->ve == b->ve && a->vt == b->vt &&
-           a->hpos == b->hpos && a->vpos == b->vpos;
+           a->ht == b->ht && a->v == b->v && a->vs == b->vs && a->ve == b->ve && a->vt == b->vt;
+}
+
+/* ref linux.patch isHdmiModeStock: any 2560x1440 timing at 241.5 or 241.7 MHz uses the bridge's stock 1440p setup */
+static int stock_1440(const struct ps5_timing *t) {
+    return t->h == 2560 && t->v == 1440 && (t->clock_khz == 241500 || t->clock_khz == 241700);
 }
 
 /* 18-byte detailed timing descriptor (VESA E-EDID 1.4 section 3.10.2). 0 = not a usable
@@ -139,7 +145,8 @@ int ps5_display_offered(const struct ps5_edid_info *e, enum ps5_mode_id id) {
     if (!e || !e->valid || (unsigned)id >= PS5_MODE_COUNT) return 0;
     const struct ps5_mode_entry *m = &ps5_display_modes[id];
     int offered = 0;
-    for (unsigned i = 0; i < e->dtd_count && !offered; i++) offered = same_timing(&e->dtd[i], &m->t);
+    for (unsigned i = 0; i < e->dtd_count && !offered; i++)
+        offered = same_timing(&e->dtd[i], &m->t) || (m->recipe == PS5_BRIDGE_1440_STOCK && stock_1440(&e->dtd[i]));
     for (unsigned i = 0; i < e->vic_count && !offered && m->vic; i++) offered = e->vic[i] == m->vic;
     if (!offered) return 0;
     /* ref linux.patch:12521-12526: 165 MHz without HDMI VSDB; above 340 MHz SCDC + scrambling. */
@@ -352,3 +359,112 @@ int ps5_flava3_modex_for(enum ps5_mode_id id, struct ps5_flava3_mode_x *o) {
     o->m7078[0] = mt.r7078[0]; o->m7078[1] = mt.r7078[1];
     return 0;
 }
+
+/* ---- any timing (see ps5-display-mode.h) ------------------------------------------------- */
+static const struct { uint8_t vic; uint16_t h, v, ht, vt; uint32_t khz; } ps5_cea[] = {   /* CTA-861 progressive timings */
+    {1, 640, 480, 800, 525, 25175},     {2, 720, 480, 858, 525, 27000},      {4, 1280, 720, 1650, 750, 74250},
+    {16, 1920, 1080, 2200, 1125, 148500}, {17, 720, 576, 864, 625, 27000},   {19, 1280, 720, 1980, 750, 74250},
+    {31, 1920, 1080, 2640, 1125, 148500}, {32, 1920, 1080, 2750, 1125, 74250}, {33, 1920, 1080, 2640, 1125, 74250},
+    {34, 1920, 1080, 2200, 1125, 74250},  {60, 1280, 720, 3300, 750, 59400}, {61, 1280, 720, 3960, 750, 74250},
+    {62, 1280, 720, 3300, 750, 74250},    {63, 1920, 1080, 2200, 1125, 297000}, {64, 1920, 1080, 2640, 1125, 297000},
+    {93, 3840, 2160, 5500, 2250, 297000}, {94, 3840, 2160, 5280, 2250, 297000}, {95, 3840, 2160, 4400, 2250, 297000},
+    {96, 3840, 2160, 5280, 2250, 594000}, {97, 3840, 2160, 4400, 2250, 594000},
+};
+uint8_t ps5_cea_vic_of(const struct ps5_timing *t) {
+    if (!t) return 0;
+    for (unsigned i = 0; i < sizeof(ps5_cea) / sizeof(ps5_cea[0]); i++) {
+        uint32_t k = ps5_cea[i].khz, d = t->clock_khz > k ? t->clock_khz - k : k - t->clock_khz;
+        if (t->h == ps5_cea[i].h && t->v == ps5_cea[i].v && t->ht == ps5_cea[i].ht && t->vt == ps5_cea[i].vt &&
+            d * 500u <= k) return ps5_cea[i].vic;       /* within 0.2 %: the 1000/1001 rates count as the same VIC */
+    }
+    return 0;
+}
+
+static int stock_recipe(const struct ps5_timing *t) {
+    uint8_t vic = ps5_cea_vic_of(t);
+    return vic == 16 || vic == 63 || vic == 97 || stock_1440(t);
+}
+
+void ps5_drive_timing(const struct ps5_timing *t, struct ps5_timing *d) {
+    *d = *t;
+    if (!stock_recipe(t)) { d->hpos = 1; d->vpos = 0; }
+}
+
+int ps5_flava3_modex_for_timing(const struct ps5_timing *t, struct ps5_flava3_mode_x *o) {
+    struct flava3_manual mt;
+    uint8_t vic;
+    if (!t || !o) return -1;
+    for (unsigned i = 0; i < sizeof(*o); i++) ((uint8_t *)o)[i] = 0;
+    vic = ps5_cea_vic_of(t);
+    o->m.high_tmds = t->clock_khz > 340000u;
+    if (vic == 16 || vic == 63) { o->m.reg7227[0] = vic; o->m.reg7070[0] = vic; o->m.reg7070[1] = vic; return 0; }
+    if (vic == 97) { o->m.reg7227[0] = 0x06; o->m.vic97_mask = 1; return 0; }
+    if (stock_1440(t)) { o->m.reg7227[0] = 0x04; o->m.reg7070[5] = 0xfb; return 0; }
+    if (vic) return -1;                                 /* PS5 Linux drives no other CEA timing (isHdmiModeValid) */
+    if (flava3_manual_build(t->h, t->hs, t->he, t->ht, t->v, t->vs, t->ve, t->vt, t->clock_khz, 1, 0, &mt)) return -1;
+    if (t->clock_khz <= 297000u) {                      /* isManualMode: setManualTimingFlava3 in stage 2 */
+        o->m.reg7227[0] = 0x05;
+        o->manual = 1;
+        for (unsigned i = 0; i < 8; i++) o->m7042[i] = mt.r7042[i];
+        for (unsigned i = 0; i < 11; i++) o->m7063[i] = mt.r7063[i];
+        o->m7078[0] = mt.r7078[0]; o->m7078[1] = mt.r7078[1];
+        return 0;
+    }
+    /* above 297 MHz: the 1440-line geometry profile (hstart 110, 1440 lines), stage 14 */
+    if (mt.r7042[0] != 0x6e || mt.r7042[1] != 0x00 || mt.r7042[6] != 0x9f || mt.r7042[7] != 0x05) return -1;
+    o->m.reg7227[0] = 0x05; o->m.reg7070[5] = 0xfb;
+    o->m.uw_geometry = 1;
+    o->m.uw_vstart[0] = mt.r7042[2]; o->m.uw_vstart[1] = mt.r7042[3];
+    o->m.uw_vtotal[0] = (uint8_t)t->vt; o->m.uw_vtotal[1] = (uint8_t)(t->vt >> 8);
+    for (unsigned i = 0; i < 11; i++) o->m.uw_counters[i] = mt.r7063[i];
+    o->m.uw_counters[11] = (uint8_t)t->vt; o->m.uw_counters[12] = (uint8_t)(t->vt >> 8);
+    o->m.uw_width[0] = mt.r7042[4]; o->m.uw_width[1] = mt.r7042[5];
+    return 0;
+}
+
+static int sink_allows(const struct ps5_edid_info *e, uint32_t khz) {   /* the TMDS rule of ps5_display_offered */
+    uint32_t limit = e->hdmi_vsdb && e->max_tmds_khz ? e->max_tmds_khz : 165000u;
+    if (e->hf_vsdb && e->hf_max_tmds_khz > limit) limit = e->hf_max_tmds_khz;
+    return khz <= limit && (khz <= 340000u || (e->hf_vsdb && e->scdc));
+}
+
+unsigned ps5_edid_candidates(const struct ps5_edid_info *e, struct ps5_mode_candidate *out, unsigned max) {
+    struct ps5_timing src[PS5_EDID_INFO_MAX_DTD + 3];
+    unsigned ns = 0, n = 0, best = 0;
+    if (!e || !e->valid || !out) return 0;
+    for (unsigned i = 0; i < e->dtd_count && ns < PS5_EDID_INFO_MAX_DTD; i++) src[ns++] = e->dtd[i];
+    for (unsigned i = 0; i < e->vic_count; i++) {      /* the stock VICs the sink lists, with their CTA timing */
+        enum ps5_mode_id id = e->vic[i] == 16 ? PS5_MODE_1080P60 : e->vic[i] == 63 ? PS5_MODE_1080P120 :
+                              e->vic[i] == 97 ? PS5_MODE_2160P60 : PS5_MODE_COUNT;
+        if (id != PS5_MODE_COUNT && ns < sizeof(src) / sizeof(src[0])) src[ns++] = ps5_display_modes[id].t;
+    }
+    for (unsigned i = 0; i < ns && n < max; i++) {
+        struct ps5_timing d; struct ps5_flava3_mode_x fx; int dup = 0;
+        const struct ps5_timing *t = &src[i];
+        if ((t->h & 1u) || t->clock_khz == 0 || t->clock_khz >= 600000u || t->ht > 0x8000u || t->vt > 0x8000u) continue;
+        if ((unsigned long long)((t->h + 63u) / 64u * 64u) * 4ull * t->v > 0x2000000ull) continue;
+        if (!sink_allows(e, t->clock_khz) || ps5_flava3_modex_for_timing(t, &fx)) continue;
+        ps5_drive_timing(t, &d);
+        for (unsigned k = 0; k < n && !dup; k++) dup = same_timing(&out[k].t, &d) && out[k].t.hpos == d.hpos && out[k].t.vpos == d.vpos;
+        if (dup) continue;
+        out[n].t = d; out[n].vic = ps5_cea_vic_of(t); out[n].preferred = 0;
+        out[n].refresh_hz = (uint16_t)(((unsigned long long)t->clock_khz * 1000ull + (unsigned long long)t->ht * t->vt / 2u) /
+                                       ((unsigned long long)t->ht * t->vt));
+        n++;
+    }
+    /* the panel's native resolution (the base block's first DTD) at its highest refresh - a larger mode the monitor
+     * also accepts (e.g. 3840x2160 on a 3440x1440 panel) would only be scaled down by it; without a native candidate
+     * the largest area at its highest refresh */
+    int native = -1;
+    for (unsigned k = 0; k < n; k++)
+        if (e->has_preferred && out[k].t.h == e->dtd[0].h && out[k].t.v == e->dtd[0].v &&
+            (native < 0 || out[k].refresh_hz > out[native].refresh_hz)) native = (int)k;
+    if (native >= 0) best = (unsigned)native;
+    else for (unsigned k = 1; k < n; k++) {
+        uint32_t ak = (uint32_t)out[k].t.h * out[k].t.v, ab = (uint32_t)out[best].t.h * out[best].t.v;
+        if (ak > ab || (ak == ab && out[k].refresh_hz > out[best].refresh_hz)) best = k;
+    }
+    if (n) out[best].preferred = 1;
+    return n;
+}
+

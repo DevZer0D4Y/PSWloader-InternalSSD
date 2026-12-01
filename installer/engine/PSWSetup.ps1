@@ -1,6 +1,14 @@
-# PSWSetup.ps1 v0.6.8 - engine of "PSWloader Setup". Started by PSWSetup.exe (same folder layout:
+# PSWSetup.ps1 v0.7.1 - engine of "PSWloader Setup". Started by PSWSetup.exe (same folder layout:
 #   <dir>\PSWSetup.exe, <dir>\engine\PSWSetup.ps1, <dir>\payload\...). Offline: everything comes from <dir>\payload.
 # Changelog:
+#   v0.7.1: PowerPlan no longer forces the maximum processor state to 100 % - it is the user's setting (Windows default 100 %),
+#     and every PSWSetup run (also from the updater) reset a lower value.
+#   v0.7.0: new component NetMsi - third-party network controllers behind the Sony proxy (MediaTek Wi-Fi) get ps5nvmsi as
+#     device LowerFilter with MSI limit 1 (ps5nvmsi 0.9.0 arms their real MSI); before, their driver never got an interrupt
+#     and failed to start (code 10).
+#   v0.6.9: new component Tpm installs the software TPM 2.0 (ps5tpm.sys + Ps5TpmService) whenever the firmware publishes a
+#     TPM 2.0 device - before, only the specialize pass of our own answer file did it, so installs with another answer file
+#     (e.g. Rufus options) and updated systems showed the TPM with code 10; $SetupVersion follows the file version again.
 #   v0.6.8: PowerPlan sets the minimum processor state to 5 % instead of 100 % - since the CPU clock bridge (ps5pwr 1.22+)
 #     Windows' request is the real clock, so 100 % held the CPU at full clock all the time; the ThermalManager sets the same
 #     5 %, so a later PSWSetup run no longer undoes it.
@@ -81,7 +89,7 @@ param([ValidateSet('Detect', 'Install', 'Uninstall')][string]$Mode = 'Detect', [
       [string]$Root = '', [string]$Data = "$env:ProgramData\PSWloader")
 $ErrorActionPreference = 'Stop'
 if (-not $Root) { $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path) }   # v0.4: $PSScriptRoot is empty in param defaults on Windows PowerShell 5.1
-$SetupVersion = '0.6.3'
+$SetupVersion = '0.7.1'
 if ($Version) { "PSWloader Setup $SetupVersion"; return }
 # v0.5.0: data of an older setup (C:\ProgramData\PS5Setup: journal, logs) moves to the PSWloader folder once
 $OldData = "$env:ProgramData\PS5Setup"
@@ -515,6 +523,44 @@ $Comp.WiFi = @{ Default = $true; Phase = 2      # ps5wifi (IW620 1B4B:2B56) + Me
     }
   }
 }
+# v0.7.0: network controllers behind the Sony proxy (bus 0x40) whose third-party driver needs interrupts (e.g. MediaTek Wi-Fi):
+# Windows only sees the shadow config there, so their MSI never reaches the real function. ps5nvmsi (0.9.0+) arms the real MSI
+# as a device LowerFilter, the same way as for the internal NVMe. Our own polling drivers (ps5gbe, ps5wifi) are left alone.
+function Get-ProxyNetInstanceKeys {
+  $out = @()
+  foreach ($dev in Get-ChildItem "$CS\Enum\PCI" -ErrorAction SilentlyContinue) {
+    foreach ($inst in Get-ChildItem $dev.PSPath -ErrorAction SilentlyContinue) {
+      $p = Get-ItemProperty $inst.PSPath -ErrorAction SilentlyContinue
+      if (-not $p -or ([string]$p.LocationInformation) -notmatch '\(64,\d+,\d+\)\s*$') { continue }
+      if ((@($p.CompatibleIDs) -join "`n") -notmatch '(?i)PCI\\CC_02') { continue }
+      if ([string]$p.Service -in @('ps5gbe', 'ps5wifi')) { continue }
+      $out += "$CS\Enum\PCI\$($dev.PSChildName)\$($inst.PSChildName)" } }
+  $out
+}
+$Comp.NetMsi = @{ Default = $true; Phase = 2
+  Detect = {
+    $inst = @(Get-ProxyNetInstanceKeys)
+    [ordered]@{ Filter = ($inst.Count -eq 0) -or (@($inst | Where-Object { ([string[]](Get-RegValue $_ 'LowerFilters')) -notcontains 'ps5nvmsi' }).Count -eq 0)
+                MsiLimit1 = ($inst.Count -eq 0) -or (@($inst | Where-Object { (Get-RegValue "$_\Device Parameters\Interrupt Management\MessageSignaledInterruptProperties" 'MessageNumberLimit') -ne 1 }).Count -eq 0)
+                DriverCurrent = ($inst.Count -eq 0) -or (Test-FileHashIs "$env:SystemRoot\System32\drivers\ps5nvmsi.sys" (Get-PayloadEntry 'drivers/ps5nvmsi/ps5nvmsi.sys').sha256) } }
+  Install = {
+    $inst = @(Get-ProxyNetInstanceKeys)
+    if ($inst.Count -eq 0) { Log '  no third-party network controller behind the proxy - nothing to do'; return }
+    if (Install-PayloadFile NetMsi 'drivers/ps5nvmsi/ps5nvmsi.sys' "$env:SystemRoot\System32\drivers\ps5nvmsi.sys") { $script:RebootNeeded = $true }
+    $sv = "$CS\Services\ps5nvmsi"
+    if (-not (Test-Path $sv)) {   # Windows on a USB drive without an internal NVMe: the Storage component did not create it
+      foreach ($kv in @(@('Type', 1, 'DWord'), @('Start', 3, 'DWord'), @('ErrorControl', 1, 'DWord'), @('ImagePath', 'System32\drivers\ps5nvmsi.sys', 'ExpandString'),
+                        @('DisplayName', 'ps5nvmsi', 'String'))) { Set-RegValue NetMsi $sv $kv[0] $kv[1] $kv[2] | Out-Null } }
+    foreach ($kv in @(@('MsiAddrTemplate', 0xFEE0000C, 'DWord'), @('MsiDataTemplate', 0x4900, 'DWord'), @('MsiDestKind', 2, 'DWord'))) {
+      if ($null -eq (Get-RegValue "$sv\Parameters" $kv[0])) { Set-RegValue NetMsi "$sv\Parameters" $kv[0] $kv[1] $kv[2] | Out-Null } }
+    foreach ($k in $inst) {
+      $lf = @(@(Get-RegValue $k 'LowerFilters') | Where-Object { $_ })
+      if ($lf -notcontains 'ps5nvmsi') { Set-RegValue NetMsi $k 'LowerFilters' ([string[]](@($lf) + 'ps5nvmsi')) MultiString | Out-Null; $script:RebootNeeded = $true }
+      $msi = "$k\Device Parameters\Interrupt Management\MessageSignaledInterruptProperties"
+      if (Set-RegValue NetMsi $msi 'MSISupported' 1 DWord) { $script:RebootNeeded = $true }
+      if (Set-RegValue NetMsi $msi 'MessageNumberLimit' 1 DWord) { $script:RebootNeeded = $true } }
+  }
+}
 $Comp.Storage = @{ Phase = 2
   # only when an NVMe sits in the internal M.2 slot (any vendor, PCI class 01/08/02 - e.g. SanDisk 15B7:5063, Samsung 144D:A80C); boot-start filters, MSI limit 1.
   # Skipped when the filters already came in as INF packages through Windows Setup (winpe-drivers\): never twice (GPT shift).
@@ -579,6 +625,24 @@ $Comp.Cmos = @{ Default = $true; Phase = 2   # ps5cmos v1.5 (6ccae2fb): RTC comp
       Invoke-Tool sc.exe @('delete', 'cpuz165') | Out-Null; Add-Journal ([ordered]@{ c = 'Cmos'; t = 'removedservice'; name = 'cpuz165'; qc = $qc[1] }) }
   }
 }
+$Comp.Tpm = @{ Default = $true; Phase = 2   # software TPM 2.0 behind the firmware's TPM2/CRB table: ps5tpm.sys (demand) + Ps5TpmService (auto)
+  Detect = { $acpi = @(Get-PciDevice 'ACPI\MSFT0101*').Count -gt 0
+             [ordered]@{ DriverCurrent = (-not $acpi) -or (Test-FileHashIs "$env:SystemRoot\System32\drivers\ps5tpm.sys" (Get-PayloadEntry 'drivers/ps5tpm/ps5tpm.sys').sha256)
+                         ServiceCurrent = (-not $acpi) -or (Test-FileHashIs "$env:SystemRoot\System32\ps5tpmd.exe" (Get-PayloadEntry 'drivers/ps5tpm/ps5tpmd.exe').sha256)
+                         DriverService = (-not $acpi) -or ((Get-RegValue "$CS\Services\ps5tpm" 'Type') -eq 1 -and (Get-RegValue "$CS\Services\ps5tpm" 'Start') -eq 3)
+                         TpmService = (-not $acpi) -or ((Get-RegValue "$CS\Services\Ps5TpmService" 'Type') -eq 0x10 -and (Get-RegValue "$CS\Services\Ps5TpmService" 'Start') -eq 2) } }
+  Install = {
+    if (@(Get-PciDevice 'ACPI\MSFT0101*').Count -eq 0) { Log '  the firmware publishes no TPM 2.0 device - software TPM not needed'; return }
+    if (Install-PayloadFile Tpm 'drivers/ps5tpm/ps5tpm.sys' "$env:SystemRoot\System32\drivers\ps5tpm.sys") { $script:RebootNeeded = $true }
+    if (Install-PayloadFile Tpm 'drivers/ps5tpm/ps5tpmd.exe' "$env:SystemRoot\System32\ps5tpmd.exe") { $script:RebootNeeded = $true }
+    foreach ($s in @(@('ps5tpm', 'kernel', 'demand', 'System32\drivers\ps5tpm.sys', 'PS5 software TPM 2.0 driver'),
+                     @('Ps5TpmService', 'own', 'auto', "$env:SystemRoot\System32\ps5tpmd.exe", 'PS5 software TPM 2.0 service'))) {
+      if (-not $PSCmdlet.ShouldProcess($s[0], "service $($s[1]) $($s[2])")) { continue }
+      if ((Invoke-Tool sc.exe @('query', $s[0]))[0] -eq 0) { Invoke-Tool sc.exe @('config', $s[0], 'type=', $s[1], 'start=', $s[2], 'binPath=', $s[3]) | Out-Null }
+      else { Invoke-Tool sc.exe @('create', $s[0], 'type=', $s[1], 'start=', $s[2], 'binPath=', $s[3], 'DisplayName=', "`"$($s[4])`"") | Out-Null
+             Add-Journal ([ordered]@{ c = 'Tpm'; t = 'service'; name = $s[0] }); $script:RebootNeeded = $true } }
+  }
+}
 $Comp.Names = @{ Default = $true; Phase = 2   # "AMD Oberon (PS5 Custom GPU)" (set-hw-names.ps1; the CPU name comes from the firmware)
   Detect = { $d = @(Get-PciDevice 'PCI\VEN_1002&DEV_13*' | Where-Object { $_.InstanceId -match 'DEV_13(FC|FE|DB|DC|DA|F9|FA|FB)' }); [ordered]@{ GpuName = ($d.Count -eq 1 -and (Get-RegValue "$CS\Enum\$($d[0].InstanceId)" 'FriendlyName') -eq 'AMD Oberon (PS5 Custom GPU)') } }
   Install = {
@@ -609,7 +673,7 @@ function Get-PowerValue([string]$Sub, [string]$Setting) {   # last two hex value
   return , @($h) }
 $UsbSub = '2a737441-1930-4402-8d77-b2bebba308a3'; $UsbLpm = 'd4e98f31-5ffe-4ce1-be31-1b38b384c009'   # v0.5.4
 $PowerSettings = @(@('SUB_SLEEP', 'STANDBYIDLE', 0), @('SUB_VIDEO', 'VIDEOIDLE', 0), @('SUB_SLEEP', 'HIBERNATEIDLE', 0),
-                   @('SUB_PROCESSOR', 'PROCTHROTTLEMIN', 5), @('SUB_PROCESSOR', 'PROCTHROTTLEMAX', 100), @('SUB_PROCESSOR', 'CPMINCORES', 100),
+                   @('SUB_PROCESSOR', 'PROCTHROTTLEMIN', 5), @('SUB_PROCESSOR', 'CPMINCORES', 100),
                    @($UsbSub, '48e6b7a6-50f5-4782-a5d4-53bb8f07e226', 0), @($UsbSub, $UsbLpm, 0))   # v0.5.4: USB suspend/LPM off; v1.2.1: CPU min 100% + core parking off for max game clocks
 $Comp.PowerPlan = @{ Default = $true; Phase = 2   # never sleep / screen off, hibernate + fast startup off
   Detect = { $r = [ordered]@{}; foreach ($s in $PowerSettings) { $v = Get-PowerValue $s[0] $s[1]; $r[$s[1]] = ($v.Count -eq 2 -and $v[0] -eq $s[2] -and $v[1] -eq $s[2]) }

@@ -1,0 +1,181 @@
+# PSWloader GPU driver 0.7.216.1234: the mode matcher (ps5hp/ps5-display-mode.c/.h) is the firmware's current one - the
+# monitor's sync polarity is not compared and every 2560x1440 timing at 241.5/241.7 MHz counts for the stock 1440p setup,
+# so Windows Settings lists the same modes the firmware and ps5pwr accept. Against 0.7.216.1233.
+--- a/driver/kmd/ps5hp/ps5-display-mode.c
++++ b/driver/kmd/ps5hp/ps5-display-mode.c
+@@ -1,4 +1,4 @@
+-/* SPDX-License-Identifier: BSD-2-Clause-Patent
++/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+  * UNTESTED ON HARDWARE - host unit test only (test_display_mode.c). See ps5-display-mode.h.
+  * Pure C, no allocation, no hardware access: usable from HdmiProbeDxe, the platform BDS
+  * library and a host test alike.
+@@ -10,9 +10,9 @@
+  * Every timing below is one PS5 Linux drove through FLAVA3 with a verified picture:
+  *  1080p60/1080p120/2160p60/1440p60(241.5 MHz): isHdmiModeValid stock set
+  *    (linux-vcn4/drivers/ps5/hdmi.c:1317-1327; ref linux.patch:12312-12329 isHdmiModeStock)
+- *  3440x1440@60/@100: is_native_ultrawide_mode (hdmi.c:808-818), user-confirmed 2026-10-18
+- *    (ultrawide kernel evidence 20261018, NATIVE-SUCCESS.md).
+- * Geometry of 1440p60 from the kprobe trace evidence/20261018/3440-native-mode-trace.txt:13,
++ *  3440x1440@60/@100: is_native_ultrawide_mode (hdmi.c:808-818), verified picture
++ *    (ultrawide kernel evidence, NATIVE-SUCCESS.md).
++ * Geometry of 1440p60 from the kprobe trace of the 3440 native mode,
+  * of 2160p60 / 1080p from CTA-861 VIC 97 / 16 / 63 (cross-checked by the MSA captures). */
+ const struct ps5_mode_entry ps5_display_modes[PS5_MODE_COUNT] = {
+     [PS5_MODE_1080P60]  = {{148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 1, 1}, 16, PS5_BRIDGE_VIC,        60, "1920x1080@60 (VIC16)"},
+@@ -21,25 +21,31 @@
+     [PS5_MODE_2160P60]  = {{594000, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250, 1, 1}, 97, PS5_BRIDGE_VIC97,      60, "3840x2160@60 (VIC97)"},
+     [PS5_MODE_3440P60]  = {{319750, 3440, 3488, 3520, 3600, 1440, 1443, 1453, 1481, 1, 0},  0, PS5_BRIDGE_UW3440,     60, "3440x1440@60 (319.75 MHz)"},
+     [PS5_MODE_3440P100] = {{543500, 3440, 3488, 3520, 3600, 1440, 1443, 1453, 1510, 1, 0},  0, PS5_BRIDGE_UW3440,    100, "3440x1440@100 (543.5 MHz)"},
+-    /* Stage B: the 2560x1440@60 DTD of the UGREEN-UHD (EDID 14.11.2026, runs/edid6-boot-20261114-091004/edid.bin,
++    /* Stage B: the 2560x1440@60 DTD of the UGREEN-UHD (from its EDID,
+      * CTA block DTD 6a 5e 00 a0 a0 a0 29 50 30 20 25 00 b0 13 32 00 00 00): H 2560/2608/2640/2720,
+-     * V 1440/1442/1447/1481, 241.7 MHz, sync byte 0x00 -> -H/-V. PS5 Linux drove exactly this timing on the UGREEN
+-     * (video=DP-1:2560x1440R@60 picks the EDID mode; linux-display-baseline-v171-full.json 03.11.:
++     * V 1440/1442/1447/1481, 241.7 MHz, sync byte 0x00 -> -H/-V. PS5 Linux drove exactly this timing on that sink
++     * (video=DP-1:2560x1440R@60 picks the EDID mode; linux-display-baseline-v171-full.json:
+      * OTG_H_TOTAL 0xa9f, OTG_H_BLANK_START_END 0x700a70, OTG_V_TOTAL 0x5c8, OTG_V_BLANK_START_END 0x2705c7, all
+      * reproduced by ps5_dcn201_otg_sync below). isHdmiModeValid accepts 241700 and the bridge recipe is the
+      * 1440 stock one (hdmi.c:1318-1319, 893-896: 0x7227=04, 0x7070[5]=fb). */
+     [PS5_MODE_2560P120] = {{497750, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1525, 1, 0}, 0, PS5_BRIDGE_UW3440, 120, "2560x1440@120 (manual geometry 497.75 MHz)"},   /* stage F: Dell S3422DWG DTD 3 */
+-    /* r5.13: UGREEN-UHD base-block DTD 2 (EDID runs/edid6-boot-20261114-091004/edid.bin): 178.2 MHz, H 1280/1390/1430/1650,
+-     * V 720/725/730/750, sync byte 0x1e -> +H/+V; the only mode above 60 Hz this sink offers (user 16.11.: "100 Hz ohne Dell"). */
++    /* r5.13: UGREEN-UHD base-block DTD 2 (from its EDID): 178.2 MHz, H 1280/1390/1430/1650,
++     * V 720/725/730/750, sync byte 0x1e -> +H/+V; the only mode above 60 Hz this sink offers. */
+     [PS5_MODE_720P144]  = {{178200, 1280, 1390, 1430, 1650,  720,  725,  730,  750, 1, 1},  0, PS5_BRIDGE_MANUAL,   144, "1280x720@144 (manual 178.2 MHz)"},
+     [PS5_MODE_UGREEN1440P60] = {{241700, 2560, 2608, 2640, 2720, 1440, 1442, 1447, 1481, 0, 0}, 0, PS5_BRIDGE_1440_STOCK, 60, "2560x1440@60 (UGREEN 241.7 MHz)"},
+ };
+ 
+ /* ---- EDID ---------------------------------------------------------------------------- */
++/* The sink's sync polarity is not compared: the firmware drives the entry's own, PS5-Linux-proven timing and polarity,
++ * and HDMI sinks lock to either polarity (e.g. a 2560x1440 monitor that lists the CVT-RB timings as -H/+V). */
+ static int same_timing(const struct ps5_timing *a, const struct ps5_timing *b) {
+     return a->clock_khz == b->clock_khz && a->h == b->h && a->hs == b->hs && a->he == b->he &&
+-           a->ht == b->ht && a->v == b->v && a->vs == b->vs && a->ve == b->ve && a->vt == b->vt &&
+-           a->hpos == b->hpos && a->vpos == b->vpos;
++           a->ht == b->ht && a->v == b->v && a->vs == b->vs && a->ve == b->ve && a->vt == b->vt;
++}
++
++/* ref linux.patch isHdmiModeStock: any 2560x1440 timing at 241.5 or 241.7 MHz uses the bridge's stock 1440p setup */
++static int stock_1440(const struct ps5_timing *t) {
++    return t->h == 2560 && t->v == 1440 && (t->clock_khz == 241500 || t->clock_khz == 241700);
+ }
+ 
+ /* 18-byte detailed timing descriptor (VESA E-EDID 1.4 section 3.10.2). 0 = not a usable
+@@ -139,7 +145,8 @@
+     if (!e || !e->valid || (unsigned)id >= PS5_MODE_COUNT) return 0;
+     const struct ps5_mode_entry *m = &ps5_display_modes[id];
+     int offered = 0;
+-    for (unsigned i = 0; i < e->dtd_count && !offered; i++) offered = same_timing(&e->dtd[i], &m->t);
++    for (unsigned i = 0; i < e->dtd_count && !offered; i++)
++        offered = same_timing(&e->dtd[i], &m->t) || (m->recipe == PS5_BRIDGE_1440_STOCK && stock_1440(&e->dtd[i]));
+     for (unsigned i = 0; i < e->vic_count && !offered && m->vic; i++) offered = e->vic[i] == m->vic;
+     if (!offered) return 0;
+     /* ref linux.patch:12521-12526: 165 MHz without HDMI VSDB; above 340 MHz SCDC + scrambling. */
+@@ -210,6 +217,39 @@
+     return ps5_display_select_fastest(e, 0, replay_mask);
+ }
+ 
++/* r5.27 (setting resolution=, ps5-settings.h v1.10): the settings choice of a mode, 1..PS5_DISPLAY_CHOICES (the order
++ * of ps5_set_res), 0 = the mode is not a selectable choice. Two entries can share a choice (2560x1440@60 stock VIC timing and
++ * the UGREEN DTD); then the first offered one with a replay wins. */
++static const struct { uint16_t h, v, hz; } ps5_choices[PS5_DISPLAY_CHOICES + 1] = {
++    {0, 0, 0}, {1920, 1080, 60}, {1920, 1080, 120}, {2560, 1440, 60}, {2560, 1440, 120},
++    {3440, 1440, 60}, {3440, 1440, 100}, {3840, 2160, 60}, {1280, 720, 144} };
++
++unsigned ps5_display_choice_of(enum ps5_mode_id id) {
++    if ((unsigned)id >= PS5_MODE_COUNT) return 0;
++    const struct ps5_mode_entry *m = &ps5_display_modes[id];
++    for (unsigned c = 1; c <= PS5_DISPLAY_CHOICES; c++)
++        if (ps5_choices[c].h == m->t.h && ps5_choices[c].v == m->t.v && ps5_choices[c].hz == m->refresh_hz) return c;
++    return 0;
++}
++
++int ps5_display_select_choice(const struct ps5_edid_info *e, unsigned choice, uint32_t replay_mask, enum ps5_mode_id *out) {
++    replay_mask |= 1u << PS5_MODE_1080P60;
++    if (!e || !e->valid || choice < 1 || choice > PS5_DISPLAY_CHOICES) return 0;
++    for (int id = 0; id < PS5_MODE_COUNT; id++) {
++        if (!(replay_mask & (1u << id)) || ps5_display_choice_of((enum ps5_mode_id)id) != choice) continue;
++        if (!ps5_display_offered(e, (enum ps5_mode_id)id)) continue;
++        if (out) *out = (enum ps5_mode_id)id;
++        return 1;
++    }
++    return 0;
++}
++
++uint32_t ps5_display_choice_mask(const struct ps5_edid_info *e, uint32_t replay_mask) {
++    uint32_t mask = 0;
++    for (unsigned c = 1; c <= PS5_DISPLAY_CHOICES; c++) if (ps5_display_select_choice(e, c, replay_mask, 0)) mask |= 1u << c;
++    return mask;
++}
++
+ /* ---- DCN values ---------------------------------------------------------------------- */
+ int ps5_dcn201_otg_sync(const struct ps5_timing *t, struct ps5_dcn201_register_write out[10]) {
+     if (!t || !out || t->hs <= t->h || t->he <= t->hs || t->ht <= t->he ||
+@@ -274,7 +314,7 @@
+         o->reg7227[0] = 0x06; o->vic97_mask = 1;
+         break;
+     case PS5_BRIDGE_UW3440: {                                   /* hdmi.c:117-125, 820-858 */
+-        /* stage F (16.11.2026): the stage-14 geometry is computed from the timing with PS5 Linux
++        /* stage F: the stage-14 geometry is computed from the timing with PS5 Linux
+          * setManualTimingFlava3 (flava3-manual.h); for 3440x1440@60/@100 this yields exactly the former constants
+          * (host test), so any +H/-V timing that keeps hstart 110 and 1440 lines can use this proven path. */
+         struct flava3_manual mt;
+--- a/driver/kmd/ps5hp/ps5-display-mode.h
++++ b/driver/kmd/ps5hp/ps5-display-mode.h
+@@ -1,4 +1,4 @@
+-/* SPDX-License-Identifier: BSD-2-Clause-Patent
++/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+  * UNTESTED ON HARDWARE (host unit test only: test_display_mode.c).
+  *
+  * Boot display mode selection for the PS5 native UEFI payload:
+@@ -8,13 +8,13 @@
+  *   -> per-mode values for OTG timing, DP MSA, DP M/N, pixel DTO, DPG and the FLAVA3 bridge.
+  *
+  * No register value in here is invented:
+- *  - whitelist timings/profiles: drivers/ps5/hdmi.c (7.1.7-ultrawide4,
++ *  - whitelist timings/profiles: drivers/ps5/hdmi.c (7.1.7,
+  *    PS5 Linux (linux-vcn4) drivers/ps5/hdmi.c:803-930 and 1305-1330),
+  *    ultrawide patch ps5-ultrawide2-full.patch:149-241.
+  *  - OTG formula: AMD optc1_program_timing (Linux, MIT); reproduces the constants of
+  *    dcn201-timing.c:ps5_dcn201_1080p_sync bit for bit (test).
+  *  - MSA formula: reproduces the DP MSA readbacks captured on PS5 Linux for 1080p, 1440p,
+- *    2160p, 3440x1440@60 and @100 (ultrawide kernel evidence 20261018 *-dp-msa.json, test).
++ *    2160p, 3440x1440@60 and @100 (ultrawide kernel evidence *-dp-msa.json, test).
+  * Only FLAVA3 (converter type 2) is handled. VERDE keeps the fixed 1080p path.
+  */
+ #ifndef PS5_DISPLAY_MODE_H
+@@ -47,7 +47,7 @@
+     PS5_MODE_3440P60,
+     PS5_MODE_3440P100,
+     PS5_MODE_UGREEN1440P60,        /* Stage B: UGREEN-UHD 2560x1440@60 DTD (241.7 MHz, -H/-V), see ps5-display-mode.c */
+-    PS5_MODE_2560P120,             /* stage F (16.11.): 2560x1440@120 +H/-V, stage-14 geometry computed (flava3-manual.h) */
++    PS5_MODE_2560P120,             /* stage F: 2560x1440@120 +H/-V, stage-14 geometry computed (flava3-manual.h) */
+     PS5_MODE_720P144,              /* r5.13: UGREEN-UHD DTD 1280x720@144 (178.2 MHz, +H/+V), manual FLAVA3 timing */
+     PS5_MODE_COUNT
+ };
+@@ -84,7 +84,7 @@
+ int ps5_edid_parse(const uint8_t *edid, unsigned bytes, struct ps5_edid_info *out);
+ 
+ /* Policy:
+- *   max_hz        highest nominal refresh allowed (60 = conservative first trial, 0 = no limit)
++ *   max_hz        highest nominal refresh allowed (60 = conservative, 0 = no limit)
+  *   replay_mask   bit (1u<<ps5_mode_id) set for every mode whose DCN replay is compiled in.
+  *                 PS5_MODE_1080P60 is always available (today's proven path).
+  * Rule: native resolution (base block first DTD) first, then the highest refresh offered at that
+@@ -107,6 +107,16 @@
+  * highest refresh offered at all (ps5_display_select_fastest). Same fallback (PS5_MODE_1080P60). */
+ enum ps5_mode_id ps5_display_select_refresh_max(const struct ps5_edid_info *edid, uint32_t replay_mask);
+ 
++/* r5.27 (setting resolution=): selectable choices 1..PS5_DISPLAY_CHOICES in the order of ps5_set_res (ps5-settings.h):
++ * 1920x1080@60, 1920x1080@120, 2560x1440@60, 2560x1440@120, 3440x1440@60, 3440x1440@100, 3840x2160@60, 1280x720@144.
++ * ps5_display_choice_of: choice of a mode table entry (0 = none). ps5_display_select_choice: 1 and *out = the first
++ * entry of that choice that the sink offers and whose replay is compiled in, else 0 (*out untouched).
++ * ps5_display_choice_mask: bit (1u<<choice) for every choice ps5_display_select_choice would accept. */
++#define PS5_DISPLAY_CHOICES 8
++unsigned ps5_display_choice_of(enum ps5_mode_id id);
++int ps5_display_select_choice(const struct ps5_edid_info *edid, unsigned choice, uint32_t replay_mask, enum ps5_mode_id *out);
++uint32_t ps5_display_choice_mask(const struct ps5_edid_info *edid, uint32_t replay_mask);
++
+ /* Entry offered by the sink (exact DTD, or VIC in the SVD list) and within its TMDS limits
+  * (165 MHz without HDMI VSDB; >340 MHz needs HF-VSDB with SCDC and a high enough rate). */
+ int ps5_display_offered(const struct ps5_edid_info *edid, enum ps5_mode_id id);

@@ -4,7 +4,10 @@
  * updating, runs <dir>\engine\PSWUpdate.ps1 elevated, and prompts to restart Windows.
  * v1.1: blocks a downgrade (package older than the installed version) with a notice, exit code 3.
  * v1.2: the dialogs in the look of the PSWloader windows (engine\PSWDialog.ps1, WPF); a plain message box if that fails;
- *         a progress window (engine\PSWProgress.ps1: percentage + one line per step) instead of the console window. */
+ *         a progress window (engine\PSWProgress.ps1: percentage + one line per step) instead of the console window.
+ * v1.3.1: payload version.json "minInstalled" - an older installation is not updated (notice, exit code 3).
+ * v1.3.1: the result dialog says first that the update is installed and a restart applies it; warnings are listed by their
+ *         own text (C:\PSWSetup\Update\last-warnings.txt, first three) instead of a general "could not be updated". */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -99,6 +102,24 @@ static int ver_cmp(const wchar_t *a, const wchar_t *b)
     if (!pb) return -1;
     int c = wcscmp(pa, pb);
     return c < 0 ? -1 : (c > 0 ? 1 : 0);
+}
+
+/* v1.3.1: up to three warning lines of the update ("- text\n" each), empty when there were none */
+static void read_last_warnings(wchar_t *out, size_t cap)
+{
+    out[0] = 0;
+    FILE *f = _wfopen(L"C:\\PSWSetup\\Update\\last-warnings.txt", L"r, ccs=UTF-8");
+    if (!f) return;
+    wchar_t line[512];
+    for (int n = 0; n < 3 && fgetws(line, 512, f); ) {
+        size_t len = wcslen(line);
+        while (len > 0 && (line[len - 1] == L'\r' || line[len - 1] == L'\n' || line[len - 1] == L' ')) line[--len] = 0;
+        wchar_t *s = line; while (*s == L' ') s++;
+        if (!*s) continue;
+        if (wcslen(out) + wcslen(s) + 4 >= cap) break;
+        wcscat(out, L"- "); wcscat(out, s); wcscat(out, L"\n"); n++;
+    }
+    fclose(f);
 }
 
 static void read_last_result(wchar_t *status, size_t status_cap,
@@ -260,6 +281,7 @@ int wmain(int argc, wchar_t **argv)
     wchar_t target_ver[64] = L"latest";
     wchar_t payload_ver[64] = L"";
     wchar_t cur_ver[64] = L"";
+    wchar_t min_ver[64] = L"";
     int payload_changed = 0;
 
     swprintf(pkg_ver_path, MAX_PATH, L"%ls\\payload\\version.json", dir);
@@ -268,6 +290,7 @@ int wmain(int argc, wchar_t **argv)
         json_get_string(pkg_json, "version", target_ver, 64);
         if (!target_ver[0]) wcscpy(target_ver, L"latest");
         payload_changed = json_get_bool(pkg_json, "payloadChanged");
+        json_get_string(pkg_json, "minInstalled", min_ver, 64);
         if (!json_get_string(pkg_json, "payloadVersion", payload_ver, 64))
             wcsncpy(payload_ver, target_ver, 63);
         free(pkg_json);
@@ -292,6 +315,21 @@ int wmain(int argc, wchar_t **argv)
                 L"Download the current updater from:\nhttps://github.com/mr-Native/PSWloader/releases",
                 cur_ver, target_ver);
             if (pswdlg(title, L"A newer PSWloader is installed", msg, L"Open releases", L"Close", MB_OK | MB_ICONWARNING) == 1)
+                ShellExecuteW(NULL, L"open", L"https://github.com/mr-Native/PSWloader/releases", NULL, NULL, SW_SHOWNORMAL);
+        }
+        return 3;
+    }
+
+    /* v1.3.1: the package updates installations from minInstalled on; older ones need a new installation */
+    if (min_ver[0] && (!cur_ver[0] || ver_cmp(cur_ver, min_ver) == -1)) {
+        if (!quiet) {
+            wchar_t msg[1024];
+            swprintf(msg, 1024,
+                L"This updater updates PSWloader %ls or newer. Installed on this PC: %ls.\n\n"
+                L"Nothing was changed. Install PSWloader %ls anew with the install files from:\n"
+                L"https://github.com/mr-Native/PSWloader/releases",
+                min_ver, cur_ver[0] ? cur_ver : L"an older version", target_ver);
+            if (pswdlg(title, L"A new installation is needed", msg, L"Open releases", L"Close", MB_OK | MB_ICONWARNING) == 1)
                 ShellExecuteW(NULL, L"open", L"https://github.com/mr-Native/PSWloader/releases", NULL, NULL, SW_SHOWNORMAL);
         }
         return 3;
@@ -387,8 +425,8 @@ int wmain(int argc, wchar_t **argv)
 
     if (rc == 0) {
         swprintf(text, 2048,
-            L"The update to %ls completed successfully.\n\n"
-            L"Restart now to finish the update.\n\n"
+            L"PSWloader %ls is installed.\n\n"
+            L"Restart Windows now to apply the changes.\n\n"
             L"Log: %ls",
             ver, logpath);
         wchar_t hd[128];
@@ -396,13 +434,17 @@ int wmain(int argc, wchar_t **argv)
         if (!no_reboot && pswdlg(title, hd, text, L"Restart now", L"Later", MB_YESNO | MB_ICONINFORMATION) == 1)
             restart_windows(L"PSWloader update completed");
     } else if (rc == 1) {
+        wchar_t warn[1600], hd[128];
+        read_last_warnings(warn, 1600);
         swprintf(text, 2048,
-            L"The update to %ls finished, but some components could not be updated.\n\n"
-            L"Restart now to apply the updated components, then check the log.\n\n"
+            L"PSWloader %ls is installed.\n\n"
+            L"Restart Windows now to apply the changes.\n\n"
+            L"%ls%ls%ls"
             L"Log: %ls",
-            ver, logpath);
-        if (!no_reboot && pswdlg(title, L"PSWloader update needs a look", text, L"Restart now", L"Later", MB_YESNO | MB_ICONWARNING) == 1)
-            restart_windows(L"PSWloader update completed with warnings");
+            ver, warn[0] ? L"Notes from the update:\n" : L"", warn[0] ? warn : L"", warn[0] ? L"\n" : L"", logpath);
+        swprintf(hd, 128, L"PSWloader updated to %ls", ver);
+        if (!no_reboot && pswdlg(title, hd, text, L"Restart now", L"Later", MB_YESNO | MB_ICONINFORMATION) == 1)
+            restart_windows(L"PSWloader update completed with notes");
     } else {
         swprintf(text, 2048,
             L"The update to %ls failed (exit code %lu). Nothing needs a restart.\n\n"

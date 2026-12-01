@@ -159,11 +159,12 @@ class CliIoctlPath(unittest.TestCase):
 
     def test_driver_uses_shared_table_and_version_constants(self):
         self.assertIn('ps5_smu_oc_decode(in->op, in->mhz, &arg, &queue)', DRV)
-        self.assertIn('#define PS5PWR_VER_MINOR 27u', DRV)
+        self.assertIn('#define PS5PWR_VER_MINOR 28u', DRV)
         self.assertIn('#define PS5PWR_VER_PATCH 0u', DRV)
-        self.assertIn('DriverVer   = 11/30/2026,1.27.0.0', (HERE / 'ps5pwr.inf').read_text())
+        self.assertIn('DriverVer   = 11/30/2026,1.28.0.0', (HERE / 'ps5pwr.inf').read_text())
         # v1.17.0: PS5 Linux fan curve in the driver (caps 0x2000), switched by Parameters\FanCurve
-        self.assertIn('0x2000u | 0x4000u | 0x8000u | 0x10000u | 0x20000u | 0x40000u | 0x80000u)', DRV)   # v1.18.0: 0x4000 hotplug FLAVA3+VERDE; v1.21.0: 0x8000 CpbDis cleared
+        self.assertIn('0x2000u | 0x4000u | 0x8000u | 0x10000u | 0x20000u | 0x40000u | 0x80000u)', DRV)
+        self.assertIn('#define PS5PWR_CAPS (0x100000u |', DRV)   # v1.28.0: 0x100000 HP_PROGRAM_TIMING (generic display modes)   # v1.18.0: 0x4000 hotplug FLAVA3+VERDE; v1.21.0: 0x8000 CpbDis cleared
         self.assertIn('reg_dword(L"FanCurve", 1)', DRV)
         # v1.17.1: fc_service runs on the ticks where it reads FanCurve itself (1.17.0 never read it), and no
         # registry write happens while icc_lock (a FAST_MUTEX, APC_LEVEL) is held
