@@ -62,19 +62,27 @@ and `BootNext` is cleared at line 943. That code comes from the EDK2 BDS library
 variable store is on this console. If that store is the SPI flash, the README is wrong for `PlatformLang` and for
 the boot options. This needs an answer before any build is called read-only.
 
-## M.2 overlay: fail-open in the UEFI layer
+## M.2 overlay: fail-open in the UEFI layer (fixed on this branch)
 
-- `Ps5InstallM2BlockIoOverlay` (`firmware/ps5-m2-overlay.h:367`) returns `EFI_NOT_FOUND` when no disk has a valid nested
+- Before the fix (v1.3.1, `firmware/ps5-m2-overlay.h:367`), `Ps5InstallM2BlockIoOverlay` returned `EFI_NOT_FOUND` when no disk had a valid nested
   GPT (`FoundStatus`, line 373). The caller (`Ps5BootWindows.c:2185-2189`) logs the status and continues with no write
   guard. The `--m2-overlay` help text in `firmware/build-uefi.py` says the same: "no-op without nested GPT".
 - `Ps5M2ShouldFailSafeProtect` (`ps5-m2-overlay.h:267`) is written for this case: a disk that looks like GameOS with no
-  usable nested table. Nothing calls it.
+  usable nested table. Nothing called it before the fix; the classifier calls it now.
 - The Windows filter `drivers/ps5m2flt/ps5m2flt.c` documents a fail-safe write protection for the same case (header
   comment, lines 12-13 and 21). Not verified here. It only runs once Windows is loaded.
 
-The brief says: in case of an error or an unknown configuration, stop without writing to the original storage. The
-UEFI layer does not do that today. For Stage 3 the install path has to deny writes to the disk, not skip the guard,
-and log why.
+The brief says: in case of an error or an unknown configuration, stop without writing to the original storage. This is
+now implemented on this branch. `Ps5M2PlanDisk` classifies every internal disk once, and `Ps5InstallM2BlockIoOverlay`
+installs write-deny hooks on a disk that shows GameOS evidence but has no valid overlay, and on a disk it cannot read.
+Reads stay open; every write returns `EFI_WRITE_PROTECTED` on BlockIo and BlockIo2. USB and removable disks are never
+denied. Blank and Windows-formatted disks keep the old pass-through, and whether a blank internal disk should be denied
+is an open decision.
+
+Evidence: 10 new host checks in `firmware/test_ps5_m2_overlay.c` (section 12); a classifier mutant fails 5 of them; and
+the simulated UEFI run in `firmware/tests/uefi-sim/` (5 variants, all as expected). The classifier uses the Case 1 and
+Case 2 rules already in the header. Nothing in the repository is a console dump that confirms them, so the read-only
+diagnostic (gate 6 below) has to log LBA 0 and the nested sectors of the PS5 before the rules are trusted.
 
 ## Write guard gaps (test-confirmed behaviour)
 
@@ -105,8 +113,11 @@ Gates 1 to 5 need the EDK2 tree to compile and to check. Gate 6 is new code and 
 
 ## Hardware-independent checks already done
 
-- `firmware/test_ps5_m2_overlay.c`: the overlay logic and the write guard on synthetic disks (see
-  `docs/stage0-baseline.md`).
+- `firmware/test_ps5_m2_overlay.c`: the overlay logic, the write guard and the fail-safe classifier on synthetic disks
+  (see `docs/stage0-baseline.md`).
+- `firmware/tests/uefi-sim/`: the overlay and the write-deny hooks run as UEFI code under OVMF/QEMU on five synthetic
+  disks. SIMULATED, EDK2 2024.02, not the pinned revision; all five variants as expected (see `docs/stage0-baseline.md`
+  and the README in that folder).
 - `firmware/acpi/ps5-dsdt.asl`: compiles with iasl, 0 errors and 0 warnings.
 
 ## What is not analysed yet

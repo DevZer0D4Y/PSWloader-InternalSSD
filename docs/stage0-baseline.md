@@ -55,7 +55,7 @@ files, not from the code.
 - `firmware/test_ps5_m2_overlay.c` (new). Host test of the real `firmware/ps5-m2-overlay.h` on synthetic disk images:
   a nested GPT at LBA 65536, the GameOS head and tail, and the synthetic GPT that Windows sees. It checks the write
   guard for every single LBA, the read masking, the refusal of corrupted nested tables, and the fail-safe classifier.
-  112,241 checks pass. To check that the test can fail, two mutants of a scratch copy of the header were run: one lets
+  112,251 checks pass (112,241 before the classifier checks were added). To check that the test can fail, two mutants of a scratch copy of the header were run: one lets
   LBA 0 be written (65,537 failures) and one stops masking the GameOS head on read (46 failures). The BlockIo hooks
   are not covered; they need EDK2.
 - `firmware/test_edid_info.py`. A missing fixture now raises `FIXTURE MISSING: ...`. Before, the helper was called
@@ -63,6 +63,29 @@ files, not from the code.
 - `tools/stage0/run-host-tests.sh` and `tools/stage0/c-tests.tsv`. The runner and the companion sources for the C tests
   that cannot be built one file at a time. Each companion set was resolved from the undefined symbols of the link and
   links cleanly.
+
+## Simulated UEFI run (EDK2 2024.02, not the pinned revision)
+
+`firmware/tests/uefi-sim/run-m2-sim.sh` builds `M2OverlayTest.efi` from `PS5SimPkg` with EDK2 edk2-stable202402,
+boots five synthetic variants under OVMF in QEMU 8.2.2, and checks the report on the USB image and the disk images.
+It is SIMULATED (see the README in that folder). The app includes the same `firmware/ps5-m2-overlay.h` the firmware
+includes, with `PS5_M2_UEFI_BINDING`; the build produced no warnings from it, and the only warnings were EDK2's own.
+
+| Variant | Result | Install result | What the probes saw |
+|---|---|---|---|
+| good | PASS | success: overlay, 3 partitions visible | LBA 0 read as the synthetic `55AA`; GameOS head and tail read as zero; head and tail writes refused on BlockIo and BlockIo2; nested write allowed |
+| corrupt | PASS | write_protected: deny hooks | raw junk read back; all four writes refused (4 deny refusals, first at LBA 1000); no sector changed |
+| junk0 | PASS | write_protected: deny hooks | as corrupt: LBA 0 junk, no nested table |
+| blank | PASS | not_found: pass-through | writes succeed (old behaviour, a decision still open) |
+| mbr | PASS | not_found: pass-through | MBR read back; writes succeed; one partition visible |
+
+Negative checks, on scratch copies: a changed byte at LBA 1000 on the corrupt disk fails the checker on the changed
+sector; a deny hook that returns success fails it on the three write statuses; a classifier that passes WRITE_DENY
+through fails 5 host checks.
+
+A checker mismatch was caught while reading the first serial log, before the checker ran in that run: EDK2 prints hex
+in upper case (`55AA`), and the checker expected lower case. The checker now compares values case-insensitively. The
+firmware code did not change for it.
 
 ## Pinned inputs
 
