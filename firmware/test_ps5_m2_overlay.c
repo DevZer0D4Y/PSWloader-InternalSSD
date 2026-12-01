@@ -233,6 +233,56 @@ int main(void) {
     CHECK(Ps5M2ShouldFailSafeProtect(Zero, Nest));                      /* nested protective MBR present */
   }
 
+  /* 12. Ps5M2PlanDisk: the class of each disk. OVERLAY and WRITE_DENY must never come out as PASSTHROUGH, and an
+   * invalid table must never leave a valid overlay behind. */
+  {
+    static UINT8 Head0[PS5_M2_HEAD_SECTORS * PS5_M2_SECTOR_SIZE], Head1[PS5_M2_HEAD_SECTORS * PS5_M2_SECTOR_SIZE];
+    static UINT8 Lba0z[PS5_M2_SECTOR_SIZE], Lba0j[PS5_M2_SECTOR_SIZE], Lba0m[PS5_M2_SECTOR_SIZE], Lba0p[PS5_M2_SECTOR_SIZE];
+    static UINT8 Hdr0[PS5_M2_SECTOR_SIZE];
+    PS5_M2_OVERLAY Out;
+    enum ps5_m2_plan P;
+    memset(Head0, 0, sizeof Head0); memset(Head1, 0, sizeof Head1); memset(Hdr0, 0, sizeof Hdr0);
+    memset(Lba0z, 0, sizeof Lba0z); memset(Lba0j, 0x5C, sizeof Lba0j);
+    memset(Lba0m, 0, sizeof Lba0m); Lba0m[510] = 0x55; Lba0m[511] = 0xAA;
+    Lba0m[446 + 4] = 0x07; Ps5M2W32(Lba0m + 446 + 8, 2048U); Ps5M2W32(Lba0m + 446 + 12, 1000000U);
+    memcpy(Lba0p, Lba0m, sizeof Lba0p); Lba0p[446 + 4] = 0xEE;   /* protective MBR of a GPT disk */
+
+    /* a) blank disk, no GameOS evidence */
+    P = Ps5M2PlanDisk(N_TOTAL, Lba0z, Head0, Hdr0, &Out);
+    CHECK(P == PS5_M2_PLAN_PASSTHROUGH && !Out.Valid);
+    /* b) valid nested GPT: overlay, whatever LBA 0 holds */
+    model_init();
+    P = Ps5M2PlanDisk(N_TOTAL, Lba0z, &gNestHead[0][0], gNestBackup, &Out);
+    CHECK(P == PS5_M2_PLAN_OVERLAY && Out.Valid && Out.PartitionCount == 3);
+    P = Ps5M2PlanDisk(N_TOTAL, Lba0j, &gNestHead[0][0], gNestBackup, &Out);
+    CHECK(P == PS5_M2_PLAN_OVERLAY && Out.Valid);
+    /* c) primary header damaged, nested PMBR and "EFI PART" still there: write-deny, no overlay */
+    model_init(); c_primary_crc();
+    P = Ps5M2PlanDisk(N_TOTAL, Lba0z, &gNestHead[0][0], gNestBackup, &Out);
+    CHECK(P == PS5_M2_PLAN_WRITE_DENY && !Out.Valid);
+    /* d) nested table without partitions: write-deny */
+    model_init(); c_no_partitions();
+    P = Ps5M2PlanDisk(N_TOTAL, Lba0z, &gNestHead[0][0], gNestBackup, &Out);
+    CHECK(P == PS5_M2_PLAN_WRITE_DENY && !Out.Valid);
+    /* e) LBA 0 holds GameOS-looking bytes without an MBR, nested area blank: write-deny */
+    P = Ps5M2PlanDisk(N_TOTAL, Lba0j, Head0, Hdr0, &Out);
+    CHECK(P == PS5_M2_PLAN_WRITE_DENY && !Out.Valid);
+    /* f) ordinary MBR disk: passthrough (Windows-formatted, not GameOS) */
+    P = Ps5M2PlanDisk(N_TOTAL, Lba0m, Head0, Hdr0, &Out);
+    CHECK(P == PS5_M2_PLAN_PASSTHROUGH && !Out.Valid);
+    /* g) GPT disk with a protective MBR and nothing else: passthrough */
+    P = Ps5M2PlanDisk(N_TOTAL, Lba0p, Head0, Hdr0, &Out);
+    CHECK(P == PS5_M2_PLAN_PASSTHROUGH && !Out.Valid);
+    /* h) only the nested "EFI PART" signature survives: write-deny */
+    memcpy(Head1 + PS5_M2_SECTOR_SIZE, "EFI PART", 8);
+    P = Ps5M2PlanDisk(N_TOTAL, Lba0z, Head1, Hdr0, &Out);
+    CHECK(P == PS5_M2_PLAN_WRITE_DENY && !Out.Valid);
+    /* i) a disk too small for the GameOS areas, nested PMBR present: write-deny, not overlay */
+    model_init();
+    P = Ps5M2PlanDisk(65536ULL + 34224ULL + 8192ULL, Lba0z, &gNestHead[0][0], gNestBackup, &Out);
+    CHECK(P == PS5_M2_PLAN_WRITE_DENY && !Out.Valid);
+  }
+
   printf("test_ps5_m2_overlay: %d checks, %d failed\n", gChecks, gFails);
   return gFails ? 1 : 0;
 }

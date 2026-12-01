@@ -7,6 +7,8 @@
  *      pointing at the same absolute partition LBAs, with FirstUsable..LastUsable clamped to the partition extent
  *      so GameOS areas ([0, 65536) and [N-34224, N)) are completely hidden from UEFI/Windows.
  *   3. Enforces a hard write guard: any write touching LBA < 65536 or LBA > N-1-34224 is refused with EFI_WRITE_PROTECTED.
+ *   4. Fail-safe (Ps5M2PlanDisk): an internal disk with GameOS evidence but no valid overlay gets write-deny hooks
+ *      (EFI_WRITE_PROTECTED for every write, reads unchanged). USB and removable disks are never write-denied.
  */
 #ifndef PS5_M2_OVERLAY_H
 #define PS5_M2_OVERLAY_H
@@ -281,9 +283,29 @@ static inline BOOLEAN Ps5M2ShouldFailSafeProtect(const UINT8 *Lba0, const UINT8 
   return FALSE;
 }
 
+/* What the firmware does with one disk (Ps5M2PlanDisk, host-tested):
+ *   PASSTHROUGH  no GameOS evidence (blank, Windows-formatted or foreign disk): left alone, as before
+ *   OVERLAY      valid nested GPT at LBA 65536: the synthetic GPT above, GameOS areas hidden and write-protected
+ *   WRITE_DENY   GameOS evidence without a valid nested GPT: reads stay open, every write is refused
+ * Before this check a GameOS disk with a damaged nested GPT got no overlay and no write guard at all (fail-open). */
+enum ps5_m2_plan {
+  PS5_M2_PLAN_PASSTHROUGH = 0,
+  PS5_M2_PLAN_OVERLAY     = 1,
+  PS5_M2_PLAN_WRITE_DENY  = 2
+};
+
+static inline enum ps5_m2_plan Ps5M2PlanDisk(UINT64 TotalSectors, const UINT8 *Lba0, const UINT8 *NestedHead34,
+                                             const UINT8 *NestedBackupHdr, PS5_M2_OVERLAY *Out) {
+  if (Ps5M2BuildOverlay(TotalSectors, NestedHead34, NestedBackupHdr, Out)) return PS5_M2_PLAN_OVERLAY;
+  if (Ps5M2ShouldFailSafeProtect(Lba0, NestedHead34)) return PS5_M2_PLAN_WRITE_DENY;
+  return PS5_M2_PLAN_PASSTHROUGH;
+}
+
 #ifdef PS5_M2_UEFI_BINDING
 #include <Protocol/BlockIo.h>
 #include <Protocol/BlockIo2.h>
+#include <Protocol/DevicePath.h>
+#include <Library/DevicePathLib.h>
 
 typedef struct {
   EFI_HANDLE             Handle;
@@ -364,49 +386,134 @@ STATIC EFI_STATUS EFIAPI Ps5M2WriteBlocksEx(EFI_BLOCK_IO2_PROTOCOL *This, UINT32
   return mPs5M2Ctx.OrigWriteBlocksEx(This, MediaId, Lba, Token, BufferSize, Buffer);
 }
 
+/* Write-deny hooks (fail-safe, Ps5M2PlanDisk == PS5_M2_PLAN_WRITE_DENY). Reads are not touched. A refused write
+ * returns EFI_WRITE_PROTECTED synchronously; the BlockIo2 token event is not signalled on an error, as the spec says. */
+#define PS5_M2_DENY_MAX 4
+STATIC UINTN  mPs5M2DenyCount;        /* internal disks with write-deny hooks */
+STATIC UINTN  mPs5M2DeniedWrites;     /* writes refused by the hooks, for the log */
+STATIC UINT64 mPs5M2FirstDeniedLba;   /* LBA of the first refused write */
+STATIC PS5_M2_OVERLAY mPs5M2Scratch;  /* classification target; copied into mPs5M2Ctx.Overlay only on success */
+
+STATIC VOID Ps5M2Refuse(UINT64 Lba, UINTN BufferSize) {
+  if (mPs5M2DeniedWrites == 0) mPs5M2FirstDeniedLba = Lba;
+  mPs5M2DeniedWrites++;
+  DEBUG((DEBUG_ERROR, "PS5 M2 fail-safe: write refused LBA=%Lu bytes=%Lu\n", Lba, (UINT64)BufferSize));
+}
+
+STATIC EFI_STATUS EFIAPI Ps5M2DenyWriteBlocks(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId,
+                                              EFI_LBA Lba, UINTN BufferSize, VOID *Buffer) {
+  (VOID)This; (VOID)MediaId; (VOID)Buffer;
+  if (BufferSize == 0) return EFI_SUCCESS;
+  Ps5M2Refuse((UINT64)Lba, BufferSize);
+  return EFI_WRITE_PROTECTED;
+}
+
+STATIC EFI_STATUS EFIAPI Ps5M2DenyWriteBlocksEx(EFI_BLOCK_IO2_PROTOCOL *This, UINT32 MediaId,
+                                                EFI_LBA Lba, EFI_BLOCK_IO2_TOKEN *Token,
+                                                UINTN BufferSize, VOID *Buffer) {
+  (VOID)This; (VOID)MediaId; (VOID)Buffer;
+  if (BufferSize == 0) {
+    if (Token != NULL && Token->Event != NULL) {
+      Token->TransactionStatus = EFI_SUCCESS;
+      gBS->SignalEvent(Token->Event);
+    }
+    return EFI_SUCCESS;
+  }
+  Ps5M2Refuse((UINT64)Lba, BufferSize);
+  return EFI_WRITE_PROTECTED;
+}
+
+/* Internal = not removable and not behind USB. Same rule as Ps5HandleBehindUsb in Ps5BootWindows.c. */
+STATIC BOOLEAN Ps5M2BehindUsb(EFI_HANDLE Handle) {
+  EFI_DEVICE_PATH_PROTOCOL *Dp = NULL;
+  if (EFI_ERROR(gBS->HandleProtocol(Handle, &gEfiDevicePathProtocolGuid, (VOID **)&Dp))) return FALSE;
+  while (Dp != NULL && !IsDevicePathEnd(Dp)) {
+    if (DevicePathType(Dp) == MESSAGING_DEVICE_PATH &&
+        (DevicePathSubType(Dp) == MSG_USB_DP || DevicePathSubType(Dp) == MSG_USB_CLASS_DP ||
+         DevicePathSubType(Dp) == MSG_USB_WWID_DP)) return TRUE;
+    Dp = NextDevicePathNode(Dp);
+  }
+  return FALSE;
+}
+
+STATIC EFI_STATUS Ps5M2InstallDeny(EFI_HANDLE Handle, EFI_BLOCK_IO_PROTOCOL *Bio) {
+  EFI_BLOCK_IO2_PROTOCOL *Bio2 = NULL;
+  if (Bio->WriteBlocks == Ps5M2DenyWriteBlocks) return EFI_ALREADY_STARTED;
+  if (mPs5M2DenyCount >= PS5_M2_DENY_MAX) return EFI_OUT_OF_RESOURCES;
+  Bio->WriteBlocks = Ps5M2DenyWriteBlocks;
+  if (!EFI_ERROR(gBS->HandleProtocol(Handle, &gEfiBlockIo2ProtocolGuid, (VOID **)&Bio2)) && Bio2 != NULL)
+    Bio2->WriteBlocksEx = Ps5M2DenyWriteBlocksEx;
+  mPs5M2DenyCount++;
+  DEBUG((DEBUG_ERROR, "PS5 M2 fail-safe: internal disk handle=%p has no valid overlay, writes refused (bio2=%u)\n",
+         Handle, (UINT32)(Bio2 != NULL)));
+  return EFI_SUCCESS;
+}
+
+/* Returns EFI_SUCCESS when the overlay is installed, EFI_WRITE_PROTECTED when only write-deny hooks were installed
+ * (GameOS evidence without a valid overlay on an internal disk), EFI_NOT_FOUND when no disk shows GameOS evidence. */
 STATIC EFI_STATUS Ps5InstallM2BlockIoOverlay(VOID) {
   if (mPs5M2Ctx.Overlay.Valid) return EFI_ALREADY_STARTED;
   EFI_HANDLE *Handles = NULL;
   UINTN Count = 0;
   EFI_STATUS Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles);
   if (EFI_ERROR(Status)) return Status;
-  EFI_STATUS FoundStatus = EFI_NOT_FOUND;
+  EFI_HANDLE OverlayHandle = NULL;
+  UINTN Denied = 0;
   for (UINTN I = 0; I < Count; I++) {
     EFI_BLOCK_IO_PROTOCOL *Bio = NULL;
     if (EFI_ERROR(gBS->HandleProtocol(Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&Bio)) || Bio == NULL || Bio->Media == NULL) continue;
     if (!Bio->Media->MediaPresent || Bio->Media->LogicalPartition || Bio->Media->BlockSize != PS5_M2_SECTOR_SIZE) continue;
     UINT64 Total = (UINT64)Bio->Media->LastBlock + 1ULL;
     if (Total <= PS5_M2_SONY_HEAD + PS5_M2_SONY_TAIL + PS5_M2_MIN_ALIGN_SECS) continue;
+    BOOLEAN Internal = !Bio->Media->RemovableMedia && !Ps5M2BehindUsb(Handles[I]);
+    UINT8 Lba0[PS5_M2_SECTOR_SIZE];
     UINT8 Head34[PS5_M2_HEAD_SECTORS * PS5_M2_SECTOR_SIZE];
     UINT8 BackupHdr[PS5_M2_SECTOR_SIZE];
     UINT64 LastLba = Total - 1ULL - PS5_M2_SONY_TAIL;
-    if (EFI_ERROR(Bio->ReadBlocks(Bio, Bio->Media->MediaId, PS5_M2_SONY_HEAD, sizeof(Head34), Head34))) continue;
-    if (EFI_ERROR(Bio->ReadBlocks(Bio, Bio->Media->MediaId, LastLba, sizeof(BackupHdr), BackupHdr))) continue;
-    if (!Ps5M2BuildOverlay(Total, Head34, BackupHdr, &mPs5M2Ctx.Overlay)) continue;
-    mPs5M2Ctx.Handle          = Handles[I];
-    mPs5M2Ctx.BlockIo         = Bio;
-    mPs5M2Ctx.OrigReadBlocks  = Bio->ReadBlocks;
-    mPs5M2Ctx.OrigWriteBlocks = Bio->WriteBlocks;
-    Bio->ReadBlocks           = Ps5M2ReadBlocks;
-    Bio->WriteBlocks          = Ps5M2WriteBlocks;
-    EFI_BLOCK_IO2_PROTOCOL *Bio2 = NULL;
-    if (!EFI_ERROR(gBS->HandleProtocol(Handles[I], &gEfiBlockIo2ProtocolGuid, (VOID **)&Bio2)) && Bio2 != NULL) {
-      mPs5M2Ctx.BlockIo2          = Bio2;
-      mPs5M2Ctx.OrigReadBlocksEx  = Bio2->ReadBlocksEx;
-      mPs5M2Ctx.OrigWriteBlocksEx = Bio2->WriteBlocksEx;
-      Bio2->ReadBlocksEx          = Ps5M2ReadBlocksEx;
-      Bio2->WriteBlocksEx         = Ps5M2WriteBlocksEx;
+    BOOLEAN Readable = !EFI_ERROR(Bio->ReadBlocks(Bio, Bio->Media->MediaId, 0, sizeof(Lba0), Lba0)) &&
+                       !EFI_ERROR(Bio->ReadBlocks(Bio, Bio->Media->MediaId, PS5_M2_SONY_HEAD, sizeof(Head34), Head34)) &&
+                       !EFI_ERROR(Bio->ReadBlocks(Bio, Bio->Media->MediaId, LastLba, sizeof(BackupHdr), BackupHdr));
+    enum ps5_m2_plan Plan = PS5_M2_PLAN_PASSTHROUGH;
+    if (!Readable) {
+      if (!Internal) continue;
+      Plan = PS5_M2_PLAN_WRITE_DENY;   /* unknown configuration: an unreadable internal disk gets no writes */
+    } else {
+      Plan = Ps5M2PlanDisk(Total, Lba0, Head34, BackupHdr, &mPs5M2Scratch);
     }
-    DEBUG((DEBUG_ERROR, "PS5 M2 overlay: installed on handle=%p bio2=%u total_sectors=%Lu parts=%u usable=[%Lu..%Lu]\n",
-           Handles[I], (UINT32)(Bio2 != NULL), Total, mPs5M2Ctx.Overlay.PartitionCount,
-           mPs5M2Ctx.Overlay.FirstUsable, mPs5M2Ctx.Overlay.LastUsable));
-    gBS->DisconnectController(Handles[I], NULL, NULL);
-    gBS->ConnectController(Handles[I], NULL, NULL, TRUE);
-    FoundStatus = EFI_SUCCESS;
-    break;
+    if (Plan == PS5_M2_PLAN_OVERLAY) {
+      if (OverlayHandle == NULL) {
+        mPs5M2Ctx.Overlay = mPs5M2Scratch;
+        OverlayHandle = Handles[I];
+      }
+    } else if (Plan == PS5_M2_PLAN_WRITE_DENY && Internal) {
+      if (!EFI_ERROR(Ps5M2InstallDeny(Handles[I], Bio))) Denied++;
+    }
   }
   FreePool(Handles);
-  return FoundStatus;
+  if (OverlayHandle == NULL) return Denied ? EFI_WRITE_PROTECTED : EFI_NOT_FOUND;
+
+  EFI_BLOCK_IO_PROTOCOL *Bio = NULL;
+  if (EFI_ERROR(gBS->HandleProtocol(OverlayHandle, &gEfiBlockIoProtocolGuid, (VOID **)&Bio)) || Bio == NULL) return EFI_NOT_FOUND;
+  mPs5M2Ctx.Handle          = OverlayHandle;
+  mPs5M2Ctx.BlockIo         = Bio;
+  mPs5M2Ctx.OrigReadBlocks  = Bio->ReadBlocks;
+  mPs5M2Ctx.OrigWriteBlocks = Bio->WriteBlocks;
+  Bio->ReadBlocks           = Ps5M2ReadBlocks;
+  Bio->WriteBlocks          = Ps5M2WriteBlocks;
+  EFI_BLOCK_IO2_PROTOCOL *Bio2 = NULL;
+  if (!EFI_ERROR(gBS->HandleProtocol(OverlayHandle, &gEfiBlockIo2ProtocolGuid, (VOID **)&Bio2)) && Bio2 != NULL) {
+    mPs5M2Ctx.BlockIo2          = Bio2;
+    mPs5M2Ctx.OrigReadBlocksEx  = Bio2->ReadBlocksEx;
+    mPs5M2Ctx.OrigWriteBlocksEx = Bio2->WriteBlocksEx;
+    Bio2->ReadBlocksEx          = Ps5M2ReadBlocksEx;
+    Bio2->WriteBlocksEx         = Ps5M2WriteBlocksEx;
+  }
+  DEBUG((DEBUG_ERROR, "PS5 M2 overlay: installed on handle=%p bio2=%u total_sectors=%Lu parts=%u usable=[%Lu..%Lu] deny_hooks=%Lu\n",
+         OverlayHandle, (UINT32)(Bio2 != NULL), mPs5M2Ctx.Overlay.TotalSectors, mPs5M2Ctx.Overlay.PartitionCount,
+         mPs5M2Ctx.Overlay.FirstUsable, mPs5M2Ctx.Overlay.LastUsable, (UINT64)mPs5M2DenyCount));
+  gBS->DisconnectController(OverlayHandle, NULL, NULL);
+  gBS->ConnectController(OverlayHandle, NULL, NULL, TRUE);
+  return EFI_SUCCESS;
 }
 #endif /* PS5_M2_UEFI_BINDING */
 
