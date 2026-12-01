@@ -1,0 +1,12 @@
+## @file
+#  Package declaration for the PS5 M2 overlay simulation (firmware/tests/uefi-sim).
+#  Test code only: it never ships in a PS5 build. See firmware/tests/uefi-sim/README.md.
+#
+#  SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+##
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = PS5SimPkg
+  PACKAGE_GUID                   = 2F767F8A-97B1-454C-97AD-FEF6977E6295
+  PACKAGE_VERSION                = 0.1

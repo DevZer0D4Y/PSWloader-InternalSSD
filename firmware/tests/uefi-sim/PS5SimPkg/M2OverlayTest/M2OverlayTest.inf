@@ -1,0 +1,40 @@
+## @file
+#  UEFI application that runs firmware/ps5-m2-overlay.h under OVMF (simulated; not a PS5 build).
+#
+#  SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = M2OverlayTest
+  FILE_GUID                      = 784231E7-A197-4A38-BC3D-EAEC460621C0
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = UefiMain
+
+[Sources]
+  M2OverlayTest.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  PS5SimPkg/PS5SimPkg.dec
+
+[LibraryClasses]
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  DevicePathLib
+  MemoryAllocationLib
+  UefiLib
+  DebugLib
+  BaseMemoryLib
+  PrintLib
+
+[Protocols]
+  gEfiBlockIoProtocolGuid                       ## CONSUMES
+  gEfiBlockIo2ProtocolGuid                      ## CONSUMES
+  gEfiDevicePathProtocolGuid                    ## CONSUMES
+  gEfiSimpleFileSystemProtocolGuid              ## CONSUMES
+
+[Guids]
+  gEfiFileInfoGuid                              ## CONSUMES
