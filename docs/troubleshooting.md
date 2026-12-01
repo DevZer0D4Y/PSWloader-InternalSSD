@@ -9,9 +9,29 @@ Please open an issue and attach the logs that fit your case:
 - **Windows does not start:** run the firmware's system check. Press `ESC` on the PSWloader Boot Manager screen, open
   *Diagnostics → Run system check*, and attach the file it writes, `\PSWloader\logs\PS5DIAG.LOG`. It goes to a FAT32 USB
   drive if one is plugged in, otherwise to the EFI partition of the Windows drive.
-- **The console goes back to GameOS before the PSWloader screen:** attach `pswloader-elf.log` from `/data/pswloader/` on
-  the console (or from `PSW\` on the USB installer drive).
+- **No picture after waking the console, the light stays on or pulses, or the console goes back to GameOS:** prepare a
+  debug drive (below) and attach its logs.
 - **Windows Setup shows no disks:** attach the folder `PSW\logs` from the USB installer drive (one log per Setup start).
+
+Please also write your console model (for example CFI-2016), the system software version and your TV or monitor model.
+
+### Debug drive
+
+The firmware cannot write to NTFS or exFAT, and it only writes into log files that are already there. For a debug run
+use a USB drive formatted as **FAT32** (any size, it can be your installer drive if that one is FAT32):
+
+1. In the root of the drive create an empty folder `PSW`.
+2. Copy `PS5UEFI.LOG`, `PS5WARM.LOG` and `PS5RESCU.LOG` from the root of `pswloader-v*-Install-Files.zip` into the root
+   of the drive. Copy them as they are; do not create or edit them yourself.
+3. Plug the drive into the console (a rear USB port, no hub), start `PSWloader.elf` and wake the console as usual.
+4. If nothing shows up, wait 2 minutes, then switch the console off by holding the power button.
+5. Back in GameOS, start `PSWloader.elf` once more. This adds to the log how far the last start got. You do not need
+   to wake the console again.
+6. Attach these files from the drive, also when they look empty:
+   - `PSW\pswloader-elf.log`
+   - `PS5UEFI.LOG`, `PS5WARM.LOG`, `PS5RESCU.LOG`
+
+`pswloader-elf.log` is also kept on the console in `/data/pswloader/` (FTP).
 
 **System software other than 13.60:** PSWloader is built to run on the same versions as PS5 Linux (3.00 to 13.60,
 Fat and Slim), but only 13.60 is tested. If you use another version, please report in an issue whether it works, with
