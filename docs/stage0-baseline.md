@@ -35,14 +35,15 @@ One test on its own, for example the M.2 overlay:
 
 | Status | Count | Meaning |
 |---|---|---|
-| PASS | 95 | exit code 0 |
+| PASS | 97 | exit code 0 |
 | FAIL | 0 | the test ran and reported a failure |
 | COVERED | 4 | built and run by a `run-*.sh` wrapper in the same folder |
 | EDK2-DEP | 1 | needs EDK2 headers that are not here |
 | FIXTURE-MISSING | 6 | needs a file that is not in git (see below) |
 
-Total 106 entries. The 95 passes include the DSDT compile with iasl (0 errors, 0 warnings) and the new
-`firmware/test_ps5_m2_overlay.c`.
+Total 108 entries. The 97 passes include the DSDT compile with iasl (0 errors, 0 warnings), the new
+`firmware/test_ps5_m2_overlay.c`, and the two read-only build tests: `firmware/test_ps5_readonly_policy.c` (51 checks)
+and `firmware/test_readonly_diag.py` (12 checks).
 
 The six fixture tests are `firmware/test_edid_info.py`, `firmware/test_720p144.c`,
 `firmware/test_display_choice.c`, `firmware/test_display_mode_ugreen.c`, `firmware/test_icc_linux_notify.c` and
@@ -111,3 +112,31 @@ pinned revisions or provide a source archive of each.
    `firmware/build-vN.sh` runs against the pinned EDK2 and the payload builds against the pinned ps5-linux-loader.
 
 The findings about the firmware's write paths and the M.2 layer are in `docs/stage1-readonly-audit.md`.
+
+## Read-only glue under OVMF (Stage 1, simulated)
+
+`firmware/tests/uefi-sim/run-ro-sim.sh` builds `PS5SimPkg/RoTest` from the glue of the read-only build
+(`firmware/ps5-readonly-diag.h`, on the release header `firmware/ps5-m2-overlay.h`) with EDK2 edk2-stable202402, boots five
+variants under OVMF in QEMU 8.2.2 and checks the USB report and the disk images with `check-ro-sim.py`. SIMULATED, like the
+M2 run above; not the pinned build, not a PS5.
+
+| Probe | Result, all five variants |
+|---|---|
+| variable guard installed | yes |
+| write-deny on whole disks not behind USB | 3 disks, the internal NVMe among them; 0 failed |
+| BlockIo writes at LBA 1000, 110000, 65600 and the BlockIo2 write at 1000 | write_protected |
+| BlockIo reads at LBA 0, 1000, 110000 | success |
+| NVMe Identify, admin queue, through the pass-through | success |
+| NVMe write at LBA 1000, I/O queue, through the pass-through | access_denied, refused before the controller |
+| non-volatile SetVariable | success, nothing stored (GetVariable: not_found) |
+| volatile SetVariable, read back | success, 4 bytes |
+| delete (size 0) of the volatile variable | success, not deleted |
+| refused variable writes; refused NVMe commands | 2; 1 |
+| passed NVMe commands | 4: Identify and the three BlockIo reads (opcode 02, I/O queue) |
+| internal disk image | no sector changed |
+
+The three BlockIo reads reach the filter because EDK2's NVMe driver issues its reads through the same pass-through protocol;
+the filter's read list is therefore exercised by every read. Writes through BlockIo are refused by the write-deny hooks before
+the driver; the pass-through filter is the second layer, shown by the refused I/O write.
+
+Not shown here: anything on a PS5. The simulation has no Sony hardware, no ICC, no PS5 firmware and no payload loader.
