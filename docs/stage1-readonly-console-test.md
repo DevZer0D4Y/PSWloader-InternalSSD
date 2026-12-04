@@ -2,22 +2,30 @@
 
 Status: not run on a console. The steps below follow what the build does (`firmware/ps5-readonly-run.h`,
 `firmware/ps5-readonly-diag.h`, `firmware/ps5_boot_manager.py`); the limits are listed at the end. The design and the
-evidence behind it are in `docs/stage1-readonly-audit.md`.
+evidence behind it are in `docs/stage1-readonly-audit.md`; what the log decides is in
+`docs/stage2-storage-feasibility-plan.md`.
 
 ## What the test does
 
-The read-only build writes one file, `PSWloader\logs\PS5RODIAG.LOG`, on the USB stick. It collects the PCI devices, the
-disks on the internal bus (their size, their model, and the first sectors of the GameOS layout), and the USB volumes. It
-protects the internal disks and the NVMe controller before it reads, and it powers the console off after the log is
-written. It does not boot Windows and does not start the release firmware.
+The read-only build answers the first question of Stage 2: can the PSWloader firmware see the console's own SSD at all,
+and through what? It writes one file, `PSWloader\logs\PS5RODIAG.LOG`, on the USB stick that holds
+`PSW\pswloader-upl.bin`, and nowhere else. The log lists:
+
+- every PCI function, with the UEFI driver that manages it and the protocols it offers;
+- every disk the firmware sees, with its size and bus, and for disks not on USB a fingerprint of the first two sectors;
+- the partitions the firmware finds on those disks, and the filesystems it can mount.
+
+Before it reads anything, the build makes every disk refuse writes, USB disks included, and limits NVMe commands to reads.
+The stick is lifted only while the log is written. Then the console switches itself off. It does not boot Windows and
+does not start the release firmware.
 
 ## Before you start
 
 - You need: a 16 GB USB stick (FAT32), a PC, the PS5 Fat on firmware 13.20 with PSWloader v1.3.1 installed (the
   `PSWloader.elf` you already use), and the file `ps5-upl.bin` sent with this step.
-- Its SHA-256 is `47fa1c290057f5c44ea48b91ef2ae597e148a77c7b09d124e813b49d91456fb7`.
-- Use a separate stick for this test. Do not use the Windows installer stick, and remove the test file again before the
-  stick is used for anything else (see step 3e).
+- Its SHA-256 is `a5664955d9b1894da6fa59d4ae2805f280535fe599640ff7066fa520bdd7cc14`.
+- Use a separate stick for this test, not the Windows installer stick, and plug in no other USB drive. Remove the test
+  file again before the stick is used for anything else (see step 3e).
 - Stop if the console runs a `PSWloader.elf` newer than v1.3.1. The loader then ignores the stick file, and the release
   firmware runs instead (see "Limits").
 - Keep your normal backups. The read-only build writes nothing to the internal SSD or to the ESP, but this is the first run
@@ -34,7 +42,7 @@ b. Create the folder `PSW` in the root of the stick and copy the file into it, r
        New-Item -ItemType Directory -Path E:\PSW -Force
        Copy-Item .\ps5-upl.bin E:\PSW\pswloader-upl.bin
 
-c. Check the copy. The hash must be `47fa1c290057f5c44ea48b91ef2ae597e148a77c7b09d124e813b49d91456fb7`. If it is not, stop and do not run the test:
+c. Check the copy. The hash must be `a5664955d9b1894da6fa59d4ae2805f280535fe599640ff7066fa520bdd7cc14`. If it is not, stop and do not run the test:
 
        Get-FileHash -Algorithm SHA256 E:\PSW\pswloader-upl.bin
 
@@ -70,7 +78,8 @@ b. The first lines should be:
 
        PSW read-only diagnostic (Stage 1), build r6.2.4
        firmware marker PSWFWREV:r6.2.4
-       rules: no write to a disk or the ESP, no UEFI variable kept after power-off; this log goes to USB only
+
+   followed by the firmware vendor, the `rules` line and `variable guard: installed before the boot manager`.
 
 c. If `PSWloader\logs\PS5DIAG.LOG` is on the stick and `PS5RODIAG.LOG` is not, the release firmware ran. Report that.
 
@@ -82,19 +91,23 @@ e. Then delete `PSW\pswloader-upl.bin` from the stick. Otherwise the next start 
 
 ## What the log contains
 
-- `PSW read-only diagnostic (Stage 1), build r6.2.4`, `firmware marker PSWFWREV:r6.2.4`, and the `rules` line.
-- `firmware ... rev ...`: the firmware vendor and revision as the console reports them.
-- `[PCI inventory]`: one line per PCI function, `bus:device.function vendor:device sub=... rev=... cls=...`.
-- `disk N: usb=... removable=... present=... size_mb=... model="..." path=...`: one line per whole disk. The model is the
-  controller's model string (no serial number); the path shows the PCI location and the bus.
-- For each disk on the internal bus: `disk N: lba0_55aa=... lba1_efi=... nested_55aa=... nested_efi=... backup_efi=...
-  plan=...`, then `nested entry` lines for each partition of the GameOS layout (type GUID, first and last LBA, name).
-- `write-deny: whole disk N refuses every write`, and `nvme filter: controller N on the internal bus, identify and reads
-  only`.
-- `nvme command passed` (up to 16 lines): the commands that reached the controller. Expected: reads (opcode 02) and
-  Identify (opcode 06).
-- `nvme command refused` and `variable write refused` lines, if any. Each is a write the build stopped.
-- `state:` and `usb log: attempt N`: the counts when the file was written.
+- The build, the `PSWFWREV` marker, the firmware vendor and revision, the rules, the state of the variable guard.
+- `write-deny: whole disk N (usb=...)`: one line per disk that now refuses writes. `nvme filter: controller N`: one line per
+  NVMe controller limited to reads.
+- `[PCI inventory]`: one line per PCI function, `bus:device.function vendor:device sub=... rev=... cls=class/subclass/prog-if
+  driver="..."`, then a `protocols:` line with the GUIDs of the protocols on that function.
+- `[Storage]`: one `disk N:` line per whole disk (`usb`, `size_mb`, `block`, `model`, `path`) and its `protocols:`. For each
+  disk not on USB: `lba0` and `lba1` fingerprint lines (`nonzero`, `distinct`, `first8`) and the `m2-layout` lines. These
+  check PSWloader's layout for M.2 drives and are expected to find nothing on the console's own SSD.
+- `[Partitions on disks not behind USB]`: what the firmware's partition driver found (number, start, size, scheme, type,
+  name).
+- `[Volumes]`: the filesystems the firmware mounted (`usb`, `marker`, size and free space).
+- `storage summary:` the counts of the above.
+- `nvme command passed` (up to 16 lines): expected reads (opcode 02) and Identify (opcode 06). `nvme command refused`,
+  `disk write refused` and `variable write refused` lines, if any: each is a write the build stopped.
+- `log target:`, `state:` and `usb log: attempt N`: where the file went and the counts at that moment.
+
+No serial number is read. The model strings are the controller's model name.
 
 ## Limits
 
@@ -104,6 +117,6 @@ e. Then delete `PSW\pswloader-upl.bin` from the stick. Otherwise the next start 
   and are not covered.
 - The loader takes the stick file only if its `PSWFWREV` is not older than the one built into the console's `PSWloader.elf`
   (`r6.2.4` here). On a newer `PSWloader.elf` the stick file is ignored and the release firmware runs.
-- The log is written only to a FAT volume behind USB. If the console does not see the stick within about two minutes, there
-  is no log, and the console switches off.
+- The log is written only to a FAT volume on USB that holds `PSW\pswloader-upl.bin`. If the console does not see that stick
+  within about two minutes, there is no log, nothing is written anywhere, and the console switches off.
 - The build is a DEBUG build. If a boot-manager assert stops the console, there is no log; report that case as well.

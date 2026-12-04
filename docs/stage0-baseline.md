@@ -113,30 +113,37 @@ pinned revisions or provide a source archive of each.
 
 The findings about the firmware's write paths and the M.2 layer are in `docs/stage1-readonly-audit.md`.
 
-## Read-only glue under OVMF (Stage 1, simulated)
+## Read-only build under OVMF (Stage 1, simulated)
 
-`firmware/tests/uefi-sim/run-ro-sim.sh` builds `PS5SimPkg/RoTest` from the glue of the read-only build
-(`firmware/ps5-readonly-diag.h`, on the release header `firmware/ps5-m2-overlay.h`) with EDK2 edk2-stable202402, boots five
-variants under OVMF in QEMU 8.2.2 and checks the USB report and the disk images with `check-ro-sim.py`. SIMULATED, like the
-M2 run above; not the pinned build, not a PS5.
+`firmware/tests/uefi-sim/run-ro-sim.sh` builds two apps from `PS5SimPkg` with EDK2 edk2-stable202402 and boots them under
+OVMF in QEMU 8.2.2 on the five synthetic variants. The machine has an ESP on virtio-blk, the internal disk on QEMU NVMe, the
+USB stick that holds `\PSW\pswloader-upl.bin`, and a second USB disk without it. Every boot uses fresh copies of the images,
+and `check-ro-sim.py` compares them with the originals. SIMULATED, like the M2 run above; not the pinned build, not a PS5.
+
+`RoTest` probes the glue (`firmware/ps5-readonly-diag.h`). All five variants pass (`check-ro-sim.py --mode glue`), and QEMU powered off by itself in each.
 
 | Probe | Result, all five variants |
 |---|---|
 | variable guard installed | yes |
-| write-deny on whole disks not behind USB | 3 disks, the internal NVMe among them; 0 failed |
-| BlockIo writes at LBA 1000, 110000, 65600 and the BlockIo2 write at 1000 | write_protected |
+| write-deny | every whole disk: the ESP, the internal NVMe, the marked stick, the second USB disk |
+| BlockIo writes at LBA 1000, 110000, 65600 of the internal disk, and the BlockIo2 write at 1000 | write_protected |
+| writes to the marked stick and to the second USB disk | write_protected, before and after the log write |
 | BlockIo reads at LBA 0, 1000, 110000 | success |
-| NVMe Identify, admin queue, through the pass-through | success |
-| NVMe write at LBA 1000, I/O queue, through the pass-through | access_denied, refused before the controller |
-| non-volatile SetVariable | success, nothing stored (GetVariable: not_found) |
-| volatile SetVariable, read back | success, 4 bytes |
-| delete (size 0) of the volatile variable | success, not deleted |
-| refused variable writes; refused NVMe commands | 2; 1 |
-| passed NVMe commands | 4: Identify and the three BlockIo reads (opcode 02, I/O queue) |
-| internal disk image | no sector changed |
+| NVMe Identify (admin queue) / NVMe write at LBA 1000 (I/O queue) through the pass-through | success / access_denied |
+| non-volatile SetVariable; volatile SetVariable; delete | success but nothing stored; stored; refused, not deleted |
+| passed NVMe commands | reads (opcode 02, I/O queue) and Identify only |
+| ESP, internal disk, second USB disk | no sector changed |
 
-The three BlockIo reads reach the filter because EDK2's NVMe driver issues its reads through the same pass-through protocol;
-the filter's read list is therefore exercised by every read. Writes through BlockIo are refused by the write-deny hooks before
-the driver; the pass-through filter is the second layer, shown by the refused I/O write.
+`RoRunTest` runs the whole diagnostic, `Ps5RoRun` (`firmware/ps5-readonly-run.h`), with stand-ins only for the disk model
+lookup and the boot manager's ConnectAll. All six runs pass (`check-ro-sim.py --mode run`): the five variants and `nomarker`. In every variant with the marked stick, the log holds the PCI
+inventory with driver names and protocols, the disks with fingerprints, the partitions and volumes, the M.2 layout
+classification of the internal disk (overlay with 3 partitions for good, write-deny for corrupt and junk0, passthrough for
+blank and mbr), and the USB log line; the ESP, the internal disk and the second USB disk are unchanged, and QEMU powered off
+by itself. In the `nomarker` variant no log was written anywhere, no image changed, and QEMU powered off after the
+two-minute wait.
+
+EDK2's NVMe driver issues BlockIo reads through the same pass-through protocol, so the filter's read list is exercised by
+every read. Writes through BlockIo are refused by the write-deny hooks before the driver; the pass-through filter is the
+second layer, shown by the refused I/O write.
 
 Not shown here: anything on a PS5. The simulation has no Sony hardware, no ICC, no PS5 firmware and no payload loader.

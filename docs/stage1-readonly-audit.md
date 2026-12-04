@@ -101,19 +101,22 @@ USB log) and `firmware/ps5-readonly-run.h` (the run). Source wiring: `firmware/t
 
 | Gate | Status | What the code does |
 |---|---|---|
-| 1. Logs to USB only | Implemented | The run never calls the release logging (`Ps5DiagSaveLog*`, the ESP fallback). The only file write is `\PSWloader\logs\PS5RODIAG.LOG` on a volume behind USB. |
+| 1. Logs to USB only | Implemented | The run never calls the release logging (`Ps5DiagSaveLog*`, the ESP fallback). The only file write is `\PSWloader\logs\PS5RODIAG.LOG`, on a volume behind USB that holds `\PSW\pswloader-upl.bin` (the test stick). |
 | 2. No configuration or step writes | Unreachable | The run powers the console off before the release path (`Ps5PowerPresetSave`, `Ps5DiagMark`, `diag=once`) is entered. Checked in the source. |
 | 3. No NV variable writes | Implemented, with one limit | `gRT->SetVariable` is replaced at the start of `PlatformBootManagerBeforeConsole`. Non-volatile, append, hardware-error and authenticated writes, and all deletes, return EFI_SUCCESS and store nothing; refused names are logged. Volatile writes pass. Limit: writes before that point (the platform's own DXE drivers) are not covered. |
 | 4. No Windows-side writes (W6 to W8, W10, W11) | Unreachable | Their release functions are not called in this build. They are not removed from the binary. |
 | 5. `LogExportDxe` writes only to USB | Not in the build | `--log-export` is not in the flag set, and `--readonly-diag` refuses it. |
-| 6. Storage inventory, read-only | Implemented | Per whole disk: bus, flags, geometry, model (controller Identify bytes 24 to 63 for NVMe, Inquiry for USB; no serial number), path kinds (PCI location). Internal disks: reads at LBA 0, 1, the nested table at LBA 65536 (34 sectors) and the backup header at LAST_LBA, classified with `Ps5M2PlanDisk`; the nested entries (type GUID, first and last LBA, name). PCI inventory from configuration reads. LBA 0 is read in addition to the list above, because the classifier needs it. |
+| 6. Storage inventory, read-only | Implemented | PCI: every function with the managing UEFI driver (ComponentName2) and the protocols on its handle. Disks: bus, flags, geometry, model (controller Identify bytes 24 to 63 for NVMe, Inquiry for USB; no serial number), path kinds, protocols. Disks not behind USB: a fingerprint of LBA 0 and 1 (non-zero bytes, distinct byte values, first 8 bytes), and on 512-byte disks PSWloader's M.2 layout check (`m2-layout`: LBA 0, 1, 65536 to 65569 and the backup header). Partitions the firmware found on disks not behind USB (type, position, name; no unique signatures). Volumes the firmware mounted (size, free space, marker). |
 | 7. Stop after the report | Implemented | `ResetSystem(EfiResetShutdown)`; if it returned, the loop halts. The release boot path is not entered. |
 
 Beyond the gates:
-- Write-deny (`EFI_WRITE_PROTECTED` on BlockIo and BlockIo2) on every whole disk not behind USB, blank disks included. This
-  decides the open question of the earlier step: a blank internal disk is denied in this build.
-- NVMe pass-through on every controller not behind USB: admin Get Log Page, Identify and Get Features; I/O Read and Compare.
-  Every other command returns EFI_ACCESS_DENIED. The first 16 passed commands are logged.
+- Write-deny (`EFI_WRITE_PROTECTED` on BlockIo and BlockIo2) on every whole disk, USB disks included. The first version of
+  this step denied only disks not behind USB. That is not safe for this project: the interface of the console's own SSD
+  is not known, and a storage device that appears behind USB would have stayed writable and could have received the log.
+  Now the only exception is the disk of the marked stick, lifted for the log write and denied again right after it.
+  Blank disks are denied as well; this decides the open question of the earlier step.
+- NVMe pass-through on every controller: admin Get Log Page, Identify and Get Features; I/O Read and Compare. Every other
+  command returns EFI_ACCESS_DENIED. The first 16 passed commands are logged.
 
 Flags of `build-vN.sh --readonly-diag`. Left out on purpose: `--native-setup`, `--lvgl-ui` (setup UI, NV writes),
 `--log-export`, `--usb-mass-quiet` (it stops USB mass storage from binding, which the log needs), `--m2-overlay` (the overlay
@@ -132,11 +135,15 @@ release firmware would run, which writes to the ESP. The first build of this ste
 build: `PSWFWREV:r6.2.4` must be found in `ps5-upl.bin` (`grep -a -o PSWFWREV:r[0-9.]* ps5-upl.bin`).
 
 Verification in this step:
-- Host: `test_ps5_readonly_policy.c`, 51 checks; `test_readonly_diag.py`, 12 checks; the whole host suite 97 PASS, 0 FAIL.
+- Host: `test_ps5_readonly_policy.c`, 53 checks (a mutant that ignores the marker fails them); `test_readonly_diag.py`,
+  15 checks; the whole host suite 97 PASS, 0 FAIL.
 - Build: pinned EDK2 `ec82c96152507d64055a8965fe261fb9aaca3279`, `build-vN.sh ro-stage1 --readonly-diag`: BUILD_EXIT=0;
-  `ps5-upl.bin` is PS5UPL01, 4,382,720 bytes, sha256 47fa1c290057f5c44ea48b91ef2ae597e148a77c7b09d124e813b49d91456fb7, marker `PSWFWREV:r6.2.4` in the clear, manifest
-  `readonly_diag: true`, no warning from the new files.
-- Simulation (EDK2 2024.02, OVMF, QEMU NVMe as the internal disk): 5 of 5 variants PASS. Results in `docs/stage0-baseline.md`.
+  `ps5-upl.bin` is PS5UPL01, 4,423,680 bytes, sha256 `a5664955d9b1894da6fa59d4ae2805f280535fe599640ff7066fa520bdd7cc14`,
+  marker `PSWFWREV:r6.2.4` in the clear, manifest `readonly_diag: true`, no warning from the new files; the variable guard
+  is the first statement of `PlatformBootManagerBeforeConsole` in the generated source.
+- Simulation (EDK2 2024.02, OVMF, QEMU NVMe as the internal disk, a marked stick and a second USB disk): the glue probes
+  pass on 5 of 5 variants and the whole run (`Ps5RoRun`) on 6 of 6, including a stick without the marker (no log, nothing
+  written, power-off). Results in `docs/stage0-baseline.md`.
 
 Not verified: anything on a PS5. Whether this flag set reaches the disk probes on the console, whether the stick is found
 within the 120 s retry window, and whether the platform's DXE drivers write anything before the boot path: only the console
@@ -146,7 +153,8 @@ Open points:
 - The variable guard returns success for a refused write. That keeps the boot manager's DEBUG ASSERTs (after a failed
   SetVariable, `BmBoot.c`) from stopping the console. The boot manager then believes the write happened; nothing in this run
   depends on it. If the console run still stops in the boot manager, the log will show the last line written.
-- Writes made by platform DXE drivers before `PlatformBootManagerBeforeConsole` are not covered (gate 3).
+- Writes made by platform DXE drivers before `PlatformBootManagerBeforeConsole` are not covered (gate 3). Commands sent
+  through other pass-through protocols (SCSI, ATA, USB) are not filtered; this build sends none.
 
 ## Hardware-independent checks already done
 
@@ -174,7 +182,7 @@ open:
 ## Console test
 
 Steps, expected log and limits: `docs/stage1-readonly-console-test.md`. The read-only UPL (`ps5-upl.bin`, sha256
-47fa1c290057f5c44ea48b91ef2ae597e148a77c7b09d124e813b49d91456fb7) is produced by `firmware/build-vN.sh ro-stage1 --readonly-diag` on the pinned EDK2 revision. The upstream EDK2
+a5664955d9b1894da6fa59d4ae2805f280535fe599640ff7066fa520bdd7cc14) is produced by `firmware/build-vN.sh ro-stage1 --readonly-diag` on the pinned EDK2 revision. The upstream EDK2
 tree the build needs was available in the scratch area; `ps5-linux-loader` is not needed for the stick route.
 
 Questions still open. None of them blocks the console run:
