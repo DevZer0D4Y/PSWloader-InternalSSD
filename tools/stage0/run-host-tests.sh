@@ -74,7 +74,8 @@ run_c() {  # C test: compile with the host compiler (plus the companions in c-te
   local -a srcs=()
   name="${src#"$HERE"/}"; log="$OUT/logs/$(logname "$name").log"
   bin="$OUT/bin/$(logname "$name")"; dir="$(dirname "$src")"; base="$(basename "$src")"
-  wrapper=$(grep -l -F "$base" "$dir"/run-*.sh 2>/dev/null | head -1)
+  # /dev/null as an extra file: with nullglob and no run-*.sh, grep would otherwise read standard input and wait on it
+  wrapper=$(grep -l -F "$base" "$dir"/run-*.sh /dev/null 2>/dev/null | head -1)
   if [ -n "$wrapper" ]; then
     printf '%s\tCOVERED\tbuilt and run by %s\n' "$name" "$(basename "$wrapper")" >> "$SUMMARY"
     return
