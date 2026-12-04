@@ -1,0 +1,44 @@
+## @file
+#  UEFI application that runs the whole read-only diagnostic (firmware/ps5-readonly-run.h) under OVMF (simulated).
+#
+#  SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = RoRunTest
+  FILE_GUID                      = 2B8D4E61-5C3A-4F7B-8E19-6A0C3D2F1B47
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = UefiMain
+
+[Sources]
+  RoRunTest.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  PS5SimPkg/PS5SimPkg.dec
+
+[LibraryClasses]
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  DevicePathLib
+  MemoryAllocationLib
+  UefiLib
+  DebugLib
+  BaseMemoryLib
+  PrintLib
+
+[Protocols]
+  gEfiBlockIoProtocolGuid                       ## CONSUMES
+  gEfiBlockIo2ProtocolGuid                      ## CONSUMES
+  gEfiDevicePathProtocolGuid                    ## CONSUMES
+  gEfiSimpleFileSystemProtocolGuid              ## CONSUMES
+  gEfiPciIoProtocolGuid                         ## CONSUMES
+  gEfiComponentName2ProtocolGuid                ## CONSUMES
+  gEfiPartitionInfoProtocolGuid                 ## CONSUMES
+
+[Guids]
+  gEfiFileInfoGuid                              ## CONSUMES
+  gEfiFileSystemInfoGuid                        ## CONSUMES

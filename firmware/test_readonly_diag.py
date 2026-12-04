@@ -73,11 +73,36 @@ class ReadonlyBuildWiring(unittest.TestCase):
                 self.assertIn('EfiResetShutdown', call)
         self.assertIn('gRT->ResetSystem(EfiResetShutdown, EFI_SUCCESS, 0, NULL);', RUN)
 
-    def test_the_only_file_write_goes_through_a_volume_behind_usb(self):
+    def test_the_only_file_write_goes_to_the_marked_usb_stick(self):
         body = GLUE[GLUE.index('STATIC EFI_STATUS Ps5RoTryUsbLog(VOID)'):]
-        self.assertLess(body.index('Ps5M2BehindUsb(Handles[I])'), body.index('OpenVolume'))
+        body = body[:body.index('\n}\n')]
+        order = ['Ps5RoDenyWrites();', 'OpenVolume', 'Ps5RoLogTargetOk(Usb, Ps5RoHasMarker(Root))',
+                 'Ps5RoLift(E, TRUE);', 'Ps5RoWriteLogIn(Root);', 'Root->Close(Root);\n    Ps5RoLift(E, FALSE);']
+        positions = [body.index(x) for x in order]
+        self.assertEqual(positions, sorted(positions), 'deny, open, marker check, lift, write, close, deny again')
+        self.assertIn('#define PS5_RO_MARKER         L"\\\\PSW\\\\pswloader-upl.bin"', GLUE)
         self.assertIn('L"PS5RODIAG.LOG"', GLUE)
         self.assertEqual(GLUE.count('OpenVolume'), 1)
+        self.assertIn('return (BOOLEAN)(BehindUsb && HasMarker);', POLICY)
+
+    def test_every_whole_disk_is_denied_usb_included(self):
+        body = GLUE[GLUE.index('STATIC VOID Ps5RoDenyWrites(VOID)'):]
+        body = body[:body.index('\n}\n')]
+        self.assertIn('if (!Ps5RoDenyDisk(Partition) || Bio->WriteBlocks == Ps5RoDenyWriteBlocks) {', body)
+        self.assertEqual(body.count('Ps5M2BehindUsb('), 1, 'USB appears only in the log line, never in the decision')
+        self.assertIn('return (BOOLEAN)!LogicalPartition;', POLICY)
+        self.assertNotIn('Ps5M2InstallDeny', GLUE)
+
+    def test_nvme_filter_has_no_usb_exception(self):
+        body = GLUE[GLUE.index('STATIC VOID Ps5RoNvmeFilterInstall(VOID)'):]
+        body = body[:body.index('\n}\n')]
+        self.assertIn('if (Pt->PassThru == Ps5RoPassThru) {\n      continue;\n    }', body)
+        self.assertEqual(body.count('Ps5M2BehindUsb('), 1, 'USB appears only in the log line')
+
+    def test_m2_layout_lines_are_labelled(self):
+        for line in ('m2-layout lba0_55aa=', 'm2-layout valid', 'm2-layout entry'):
+            self.assertIn(line, RUN)
+        self.assertIn("PSWloader's layout for drives in the M.2 slot", RUN)
 
     def test_nvme_filter_and_deny_are_installed_before_the_first_read(self):
         body = RUN[RUN.index('STATIC VOID Ps5RoRun(VOID)'):]

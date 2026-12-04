@@ -59,12 +59,20 @@ last column. It regenerates the original images with `make_images.py`, so the co
   probe those sectors; see `docs/stage1-readonly-audit.md`.
 - A pass means the probes behave as expected on this stack. It does not show that the PS5 install path works.
 
-## Read-only glue (run-ro-sim.sh)
+## Read-only build (run-ro-sim.sh)
 
-`run-ro-sim.sh` runs the same five synthetic variants with `PS5SimPkg/RoTest/RoTest.efi`, which calls the glue of the
-Stage 1 read-only build (`firmware/ps5-readonly-diag.h`): the variable guard, the write-deny hooks on the whole disks not
-behind USB, the NVMe pass-through filter, and the log written to `\PSWloader\logs\PS5RODIAG.LOG` on the USB image.
-`check-ro-sim.py` expects every probe to be refused or passed as the policy says, every passed NVMe command to be a read,
-and no sector of the internal image to change. Same limits as above: SIMULATED, EDK2 2024.02, QEMU NVMe for the internal disk.
+`run-ro-sim.sh` tests the Stage 1 read-only build with two apps on the same five synthetic variants. The machine adds two
+USB disks: the stick that holds `\PSW\pswloader-upl.bin` (the log target) and a second USB disk without it.
+
+- `PS5SimPkg/RoTest` probes the glue (`firmware/ps5-readonly-diag.h`): the variable guard, write-deny on every whole disk
+  (the internal disk, the ESP, both USB disks), the NVMe pass-through filter, the log on the marked stick, and the stick
+  refusing writes again after the log. Checked by `check-ro-sim.py --mode glue`.
+- `PS5SimPkg/RoRunTest` runs the whole diagnostic, `Ps5RoRun` (`firmware/ps5-readonly-run.h`), with stand-ins only for the
+  disk model lookup and the boot manager's ConnectAll. Checked by `check-ro-sim.py --mode run`: the sections of the log,
+  the classification of the internal disk, and a `nomarker` variant whose stick lacks the marker: no log, nothing written.
+
+Every boot runs on fresh copies of the images. The checker compares them with the originals (the ESP, the internal disk
+and the second USB disk must not change), and requires QEMU to have powered off by itself (exit status 0, not the timeout).
+Same limits as above: SIMULATED, EDK2 2024.02, QEMU NVMe for the internal disk.
 
     EDK2=/path/to/edk2 firmware/tests/uefi-sim/run-ro-sim.sh [OUTDIR]

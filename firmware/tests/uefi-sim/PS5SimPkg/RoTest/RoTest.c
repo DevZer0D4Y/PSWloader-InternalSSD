@@ -8,9 +8,11 @@
  *
  * Order, as Ps5RoRun does it: the variable guard, the write-deny hooks, the NVMe filter, the probes, the log on USB.
  * Probes: reads at LBA 0 and in the GameOS head and tail; writes at LBA 1000 (head), 110000 (tail) and 65600 (nested
- * area) through BlockIo, and the head write through BlockIo2 when the device has it; NVMe Identify on the admin queue and a
- * write at LBA 1000 on the I/O queue through the pass-through; a non-volatile SetVariable, a volatile one, and a delete.
- * Output: key=value lines in \PSWloader\logs\PS5RODIAG.LOG on the USB volume, written by Ps5RoTryUsbLog().
+ * area) through BlockIo, and the head write through BlockIo2 when the device has it; a write to the marked USB stick and
+ * to a second USB disk without the marker (both refused: every whole disk is denied); NVMe Identify on the admin queue and
+ * a write at LBA 1000 on the I/O queue through the pass-through; a non-volatile SetVariable, a volatile one, and a delete.
+ * Output: key=value lines in \PSWloader\logs\PS5RODIAG.LOG on the marked stick, written by Ps5RoTryUsbLog(); then one
+ * more write probe to the stick (refused again) and the log once more.
  */
 
 #define PS5_M2_UEFI_BINDING 1
@@ -40,6 +42,9 @@
 #define SIM_HEAD_LBA          1000ULL
 #define SIM_TAIL_LBA          110000ULL
 #define SIM_NESTED_LBA        65600ULL
+#define SIM_STICK_SECTORS     131072ULL   /* usb-<variant>.img, 64 MiB, holds \PSW\pswloader-upl.bin */
+#define SIM_USB2_SECTORS      98304ULL    /* usb2-<variant>.img, 48 MiB, no marker */
+#define SIM_USB_PROBE_LBA     100ULL
 
 STATIC EFI_GUID mSimVarGuid = { 0x5a0c4b3e, 0x0e2f, 0x4c8a, { 0x9b, 0x11, 0x2d, 0x6e, 0x8f, 0x3a, 0x71, 0x42 } };
 
@@ -90,6 +95,30 @@ STATIC EFI_BLOCK_IO_PROTOCOL *FindInternal(EFI_HANDLE *OutHandle)
     if (OutHandle != NULL) {
       *OutHandle = H[I];
     }
+  }
+  FreePool(H);
+  return Found;
+}
+
+/* A whole disk behind USB with the given number of sectors. */
+STATIC EFI_BLOCK_IO_PROTOCOL *FindUsbDisk(UINT64 Sectors)
+{
+  EFI_HANDLE *H = NULL;
+  UINTN N = 0;
+  UINTN I;
+  EFI_BLOCK_IO_PROTOCOL *Found = NULL;
+  if (EFI_ERROR(gBS->LocateHandleBuffer(ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &N, &H))) {
+    return NULL;
+  }
+  for (I = 0; I < N && Found == NULL; I++) {
+    EFI_BLOCK_IO_PROTOCOL *B = NULL;
+    if (EFI_ERROR(gBS->HandleProtocol(H[I], &gEfiBlockIoProtocolGuid, (VOID **)&B)) || B == NULL || B->Media == NULL) {
+      continue;
+    }
+    if (B->Media->LogicalPartition || (UINT64)B->Media->LastBlock + 1ULL != Sectors || !Ps5M2BehindUsb(H[I])) {
+      continue;
+    }
+    Found = B;
   }
   FreePool(H);
   return Found;
@@ -173,8 +202,6 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
   Ps5RoDenyWrites();
   AsciiSPrint(T, sizeof(T), "%Lu", (UINT64)mPs5RoDenied);
   Kv("deny_whole_disks", T);
-  AsciiSPrint(T, sizeof(T), "%Lu", (UINT64)mPs5RoDenyFailed);
-  Kv("deny_failed", T);
 
   Ps5RoNvmeFilterInstall();
   AsciiSPrint(T, sizeof(T), "%Lu", (UINT64)mPs5RoPtCount);
@@ -186,7 +213,7 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     goto Report;
   }
   Kv("internal_disk", "found");
-  AsciiSPrint(T, sizeof(T), "%a", Bio->WriteBlocks == Ps5M2DenyWriteBlocks ? "1" : "0");
+  AsciiSPrint(T, sizeof(T), "%a", Bio->WriteBlocks == Ps5RoDenyWriteBlocks ? "1" : "0");
   Kv("internal_deny", T);
 
   /* Reads still pass the hooks */
@@ -233,6 +260,25 @@ EFI_STATUS EFIAPI UefiMain(IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *Syste
     Kv("write_head1000_ex", T);
   } else {
     Kv("write_head1000_ex", "no_blockio2");
+  }
+
+  /* The marked stick and the second USB disk are whole disks too: both refuse writes outside the log write */
+  {
+    EFI_BLOCK_IO_PROTOCOL *Stick = FindUsbDisk(SIM_STICK_SECTORS);
+    EFI_BLOCK_IO_PROTOCOL *Usb2 = FindUsbDisk(SIM_USB2_SECTORS);
+    Kv("stick_found", Stick != NULL ? "found" : "not_found");
+    if (Stick != NULL) {
+      Kv("stick_deny", Stick->WriteBlocks == Ps5RoDenyWriteBlocks ? "1" : "0");
+      S = Stick->WriteBlocks(Stick, Stick->Media->MediaId, SIM_USB_PROBE_LBA, sizeof(Pat), Pat);
+      StatusText(S, T, sizeof(T));
+      Kv("stick_write", T);
+    }
+    Kv("usb2_found", Usb2 != NULL ? "found" : "not_found");
+    if (Usb2 != NULL) {
+      S = Usb2->WriteBlocks(Usb2, Usb2->Media->MediaId, SIM_USB_PROBE_LBA, sizeof(Pat), Pat);
+      StatusText(S, T, sizeof(T));
+      Kv("usb2_write", T);
+    }
   }
 
   /* NVMe pass-through: Identify on the admin queue passes, a write on the I/O queue is refused before the controller */
@@ -288,10 +334,27 @@ Report:
   Kv("pt_allowed", T);
   AsciiSPrint(T, sizeof(T), "%Lu", (UINT64)mPs5RoPtRefused);
   Kv("pt_refused", T);
+  AsciiSPrint(T, sizeof(T), "%Lu", (UINT64)mPs5RoWritesRefused);
+  Kv("writes_refused", T);
+  AsciiSPrint(T, sizeof(T), "%Lu", (UINT64)mPs5RoDenyNoSlot);
+  Kv("deny_no_slot", T);
   Kv("end", "done");
   S = Ps5RoTryUsbLog();
   StatusText(S, T, sizeof(T));
   Print(L"RO-SIM usb_log=%a\r\n", T);
+  /* After the log write the stick refuses writes again; the second log write carries the result */
+  {
+    EFI_BLOCK_IO_PROTOCOL *Stick = FindUsbDisk(SIM_STICK_SECTORS);
+    if (Stick != NULL) {
+      S = Stick->WriteBlocks(Stick, Stick->Media->MediaId, SIM_USB_PROBE_LBA, sizeof(Pat), Pat);
+      StatusText(S, T, sizeof(T));
+      Kv("stick_write_after", T);
+    }
+    Kv("end2", "done");
+    S = Ps5RoTryUsbLog();
+    StatusText(S, T, sizeof(T));
+    Print(L"RO-SIM usb_log2=%a\r\n", T);
+  }
   gRT->ResetSystem(EfiResetShutdown, EFI_SUCCESS, 0, NULL);
   return EFI_SUCCESS;
 }

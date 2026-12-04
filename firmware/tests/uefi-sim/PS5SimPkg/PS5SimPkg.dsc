@@ -52,3 +52,4 @@
 [Components.X64]
   PS5SimPkg/M2OverlayTest/M2OverlayTest.inf
   PS5SimPkg/RoTest/RoTest.inf
+  PS5SimPkg/RoRunTest/RoRunTest.inf

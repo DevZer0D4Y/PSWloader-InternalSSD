@@ -30,7 +30,8 @@ def prepare_windows_boot(root,implementation,setup_menu=False,readonly=False):
         '  DEBUG ((DEBUG_INFO, "PS5 Windows boot path returned: %r\\n", Status));\n'
         '  EfiBootManagerRefreshAllBootOption ();')
     inf=inf.replace('[Guids]\n','[Guids]\n  gEfiEventExitBootServicesGuid ## CONSUMES\n  gEfiFileInfoGuid ## CONSUMES\n  gEfiGlobalVariableGuid ## CONSUMES\n')
-    if readonly: inf=inf.replace('[Protocols]\n','[Protocols]\n  gEfiPciIoProtocolGuid ## CONSUMES\n')   # Stage 1: ps5-readonly-run.h reads PCI configuration space
+    if readonly: inf=inf.replace('[Protocols]\n','[Protocols]\n  gEfiPciIoProtocolGuid ## CONSUMES\n  gEfiComponentName2ProtocolGuid ## CONSUMES\n')   # Stage 1: PCI inventory, driver names
+    if readonly: inf=inf.replace('[Guids]\n','[Guids]\n  gEfiFileSystemInfoGuid ## CONSUMES\n')   # Stage 1: volume sizes
     inf=inf.replace(inf_anchor,inf_anchor+'  Ps5BootWindows.c\n').replace(protocol_anchor,
         protocol_anchor+'  gEfiSimpleFileSystemProtocolGuid ## CONSUMES\n'
         '  gEfiPartitionInfoProtocolGuid ## CONSUMES\n'

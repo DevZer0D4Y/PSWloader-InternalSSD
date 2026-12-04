@@ -23,14 +23,23 @@
 #define PS5_RO_IO_READ               0x02U
 #define PS5_RO_IO_COMPARE            0x05U
 
-/* Write-deny hooks go on every whole disk that is not behind USB. A logical partition writes through its parent disk,
- * so it needs no hook of its own, and a USB disk must stay writable for the log. */
-static inline BOOLEAN Ps5RoDenyDisk(BOOLEAN BehindUsb, BOOLEAN LogicalPartition)
+/* Write-deny hooks go on every whole disk, USB disks included: the interface of the console's own SSD is not known, so
+ * "behind USB" does not prove "not the console's storage". A logical partition writes through its parent disk and needs
+ * no hook of its own. The one exception is made by the caller: the parent disk of the log volume is lifted only while
+ * the log is written (Ps5RoTryUsbLog in ps5-readonly-diag.h). */
+static inline BOOLEAN Ps5RoDenyDisk(BOOLEAN LogicalPartition)
 {
-  return (BOOLEAN)(!BehindUsb && !LogicalPartition);
+  return (BOOLEAN)!LogicalPartition;
 }
 
-/* NVMe pass-through of a controller that is not behind USB: identification and reads only. Anything else, and any
+/* The log goes only to a volume behind USB that holds the test marker \PSW\pswloader-upl.bin, the stick prepared for the
+ * console test. Any other volume, USB or not, is never written. */
+static inline BOOLEAN Ps5RoLogTargetOk(BOOLEAN BehindUsb, BOOLEAN HasMarker)
+{
+  return (BOOLEAN)(BehindUsb && HasMarker);
+}
+
+/* NVMe pass-through of every controller: identification and reads only. Anything else, and any
  * queue type other than admin or I/O, is refused. */
 static inline BOOLEAN Ps5RoNvmeAllowed(UINT8 Opcode, UINT8 QueueType)
 {

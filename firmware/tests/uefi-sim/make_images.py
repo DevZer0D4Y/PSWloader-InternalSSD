@@ -112,15 +112,28 @@ def main():
     ap.add_argument("outdir")
     ap.add_argument("--efi", required=True, help="M2OverlayTest.efi built by EDK2")
     ap.add_argument("--variants", default=",".join(VARIANTS))
+    ap.add_argument("--marker", action="store_true",
+                    help="put \\PSW\\pswloader-upl.bin on the USB stick (the log target of the read-only build)")
+    ap.add_argument("--usb2", action="store_true",
+                    help="also make usb2-<variant>.img, a second USB disk without the marker")
     args = ap.parse_args()
     out = Path(args.outdir)
     out.mkdir(parents=True, exist_ok=True)
     variants = [v for v in args.variants.split(",") if v]
     esp = make_fat16(out / "esp.img", 32768, "PSWESP", ["::/EFI", "::/EFI/BOOT"])
     subprocess.run(["mcopy", "-i", str(esp), args.efi, "::/EFI/BOOT/BOOTX64.EFI"], check=True)
+    marker = out / "marker.bin"
+    if args.marker:
+        marker.write_bytes(b"PSW-SIM-MARKER\n" * 256)
     for v in variants:
-        (out / ("internal-%s.img" % v)).write_bytes(internal_image(v))
-        make_fat16(out / ("usb-%s.img" % v), 65536, "PSWUSB")
+        # "nomarker": the good internal disk with a stick that does not carry the marker, and no second USB disk
+        (out / ("internal-%s.img" % v)).write_bytes(internal_image("good" if v == "nomarker" else v))
+        usb = make_fat16(out / ("usb-%s.img" % v), 65536, "PSWUSB")
+        if args.marker and v != "nomarker":
+            subprocess.run(["mmd", "-i", str(usb), "::/PSW"], check=True)
+            subprocess.run(["mcopy", "-i", str(usb), str(marker), "::/PSW/pswloader-upl.bin"], check=True)
+        if args.usb2 and v != "nomarker":
+            make_fat16(out / ("usb2-%s.img" % v), 49152, "PSWOTHER")
     print("images in %s: esp.img, %s" % (out, ", ".join("internal-%s.img, usb-%s.img" % (v, v) for v in variants)))
 
 

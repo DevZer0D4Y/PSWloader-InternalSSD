@@ -22,11 +22,15 @@ static int fails = 0;
 
 int main(void)
 {
-  /* Write-deny: whole disks that are not behind USB. */
-  CHECK(Ps5RoDenyDisk(FALSE, FALSE) == TRUE,  "internal whole disk is denied");
-  CHECK(Ps5RoDenyDisk(TRUE, FALSE) == FALSE,  "USB whole disk stays writable (the log goes there)");
-  CHECK(Ps5RoDenyDisk(FALSE, TRUE) == FALSE,  "internal partition is not hooked (its parent disk is)");
-  CHECK(Ps5RoDenyDisk(TRUE, TRUE) == FALSE,   "USB partition stays writable");
+  /* Write-deny: every whole disk, USB included; partitions write through their parent disk. */
+  CHECK(Ps5RoDenyDisk(FALSE) == TRUE,  "whole disk is denied (internal or USB)");
+  CHECK(Ps5RoDenyDisk(TRUE) == FALSE,  "partition is not hooked (its parent disk is)");
+
+  /* Log target: a USB volume with the test marker, nothing else. */
+  CHECK(Ps5RoLogTargetOk(TRUE, TRUE) == TRUE,    "USB volume with the marker takes the log");
+  CHECK(Ps5RoLogTargetOk(TRUE, FALSE) == FALSE,  "USB volume without the marker is not written");
+  CHECK(Ps5RoLogTargetOk(FALSE, TRUE) == FALSE,  "non-USB volume with the marker is not written");
+  CHECK(Ps5RoLogTargetOk(FALSE, FALSE) == FALSE, "non-USB volume without the marker is not written");
 
   /* NVMe admin queue: identification and reads only. */
   CHECK(Ps5RoNvmeAllowed(0x06, 0) == TRUE,  "admin Identify allowed");

@@ -6,10 +6,13 @@
  *  - gRT->SetVariable: a refused write returns EFI_SUCCESS and stores nothing. Returning an error would trip the
  *    ASSERT_EFI_ERROR checks of the boot manager (DEBUG build) and could stop the console before the log is written.
  *    Every refused name is counted and the first ones are logged.
- *  - BlockIo and BlockIo2 of every whole disk not behind USB: WriteBlocks returns EFI_WRITE_PROTECTED (Ps5M2InstallDeny).
- *  - NVM Express Pass Thru of every controller not behind USB: only the commands of ps5-readonly-policy.h pass.
- *  - The only file written is \PSWloader\logs\PS5RODIAG.LOG on a volume behind USB.
- * Not covered: writes made before PlatformBootManagerBeforeConsole runs (the platform's own DXE drivers).
+ *  - BlockIo and BlockIo2 of every whole disk, USB disks included: WriteBlocks returns EFI_WRITE_PROTECTED. The interface
+ *    of the console's own SSD is not known, so "behind USB" is not taken as "not the console's storage".
+ *  - The log goes to one volume only: a volume behind USB that holds \PSW\pswloader-upl.bin, the stick of the console
+ *    test. The writes of that volume's whole disk are lifted for the log write and denied again right after it.
+ *  - NVM Express Pass Thru of every controller: only the commands of ps5-readonly-policy.h pass.
+ * Not covered: writes made before PlatformBootManagerBeforeConsole runs (the platform's own DXE drivers), and commands
+ * sent through other pass-through protocols (SCSI, ATA, USB). This build sends none.
  */
 #ifndef PS5_READONLY_DIAG_H
 #define PS5_READONLY_DIAG_H
@@ -18,12 +21,14 @@
 #include <Library/PrintLib.h>
 #include "ps5-readonly-policy.h"
 
-#define PS5_RO_LOG_BYTES      65536U
+#define PS5_RO_LOG_BYTES      98304U
 #define PS5_RO_LOG_NAME       L"PS5RODIAG.LOG"
+#define PS5_RO_MARKER         L"\\PSW\\pswloader-upl.bin"
 #define PS5_RO_PT_MAX         4U
+#define PS5_RO_DENY_MAX       16U
 #define PS5_RO_REFUSE_LINES   32U
 #define PS5_RO_PASS_LINES     16U
-#define PS5_RO_WAIT_ATTEMPTS  1200U      /* 100 ms each: up to 120 s for a USB FAT volume */
+#define PS5_RO_WAIT_ATTEMPTS  1200U      /* 100 ms each: up to 120 s for the marked USB stick */
 
 STATIC CHAR8  mPs5RoLog[PS5_RO_LOG_BYTES];
 STATIC UINTN  mPs5RoLogLen = 0;
@@ -92,12 +97,61 @@ VOID Ps5RoInstallVariableGuard(VOID)
   mPs5RoGuardOn = TRUE;
 }
 
-/* ---- write-deny on whole disks not behind USB --------------------------------------------------------------------- */
+/* ---- write-deny on every whole disk ------------------------------------------------------------------------------- */
 
-STATIC UINTN mPs5RoDenied = 0;       /* whole disks that got the hooks in this run */
-STATIC UINTN mPs5RoDenyFailed = 0;   /* whole disks that did not (see the log line) */
+typedef struct {
+  EFI_BLOCK_IO_PROTOCOL     *Bio;
+  EFI_BLOCK_WRITE           OrigWrite;
+  EFI_BLOCK_IO2_PROTOCOL    *Bio2;
+  EFI_BLOCK_WRITE_EX        OrigWriteEx;
+} PS5_RO_DENY_ENTRY;
 
-/* Idempotent: a disk that already has the hooks is skipped without a log line. */
+STATIC PS5_RO_DENY_ENTRY mPs5RoDeny[PS5_RO_DENY_MAX];
+STATIC UINTN mPs5RoDenyCount = 0;       /* disks whose original write functions are kept (only these can be lifted) */
+STATIC UINTN mPs5RoDenied = 0;          /* whole disks that refuse every write */
+STATIC UINTN mPs5RoDenyNoSlot = 0;      /* denied without a kept original: never lifted, so never the log disk */
+STATIC UINTN mPs5RoWritesRefused = 0;   /* writes refused by the hooks */
+
+STATIC VOID Ps5RoRefused(UINT64 Lba, UINTN Bytes)
+{
+  mPs5RoWritesRefused++;
+  if (mPs5RoWritesRefused <= PS5_RO_REFUSE_LINES) {
+    Ps5RoLine("disk write refused: lba=%Lu bytes=%u", Lba, (UINT32)Bytes);
+  }
+}
+
+STATIC EFI_STATUS EFIAPI Ps5RoDenyWriteBlocks(EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId, EFI_LBA Lba,
+                                              UINTN BufferSize, VOID *Buffer)
+{
+  (VOID)This;
+  (VOID)MediaId;
+  (VOID)Buffer;
+  if (BufferSize == 0) {
+    return EFI_SUCCESS;
+  }
+  Ps5RoRefused((UINT64)Lba, BufferSize);
+  return EFI_WRITE_PROTECTED;
+}
+
+/* A refused write returns EFI_WRITE_PROTECTED synchronously; the token event is not signalled on an error. */
+STATIC EFI_STATUS EFIAPI Ps5RoDenyWriteBlocksEx(EFI_BLOCK_IO2_PROTOCOL *This, UINT32 MediaId, EFI_LBA Lba,
+                                                EFI_BLOCK_IO2_TOKEN *Token, UINTN BufferSize, VOID *Buffer)
+{
+  (VOID)This;
+  (VOID)MediaId;
+  (VOID)Buffer;
+  if (BufferSize == 0) {
+    if (Token != NULL && Token->Event != NULL) {
+      Token->TransactionStatus = EFI_SUCCESS;
+      gBS->SignalEvent(Token->Event);
+    }
+    return EFI_SUCCESS;
+  }
+  Ps5RoRefused((UINT64)Lba, BufferSize);
+  return EFI_WRITE_PROTECTED;
+}
+
+/* Idempotent: a disk that already refuses writes is skipped without a log line. */
 STATIC VOID Ps5RoDenyWrites(VOID)
 {
   EFI_HANDLE *Handles = NULL;
@@ -108,27 +162,57 @@ STATIC VOID Ps5RoDenyWrites(VOID)
   }
   for (I = 0; I < Count; I++) {
     EFI_BLOCK_IO_PROTOCOL *Bio = NULL;
+    EFI_BLOCK_IO2_PROTOCOL *Bio2 = NULL;
     BOOLEAN Partition = FALSE;
-    EFI_STATUS S;
     if (EFI_ERROR(gBS->HandleProtocol(Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&Bio)) || Bio == NULL) {
       continue;
     }
     if (Bio->Media != NULL && Bio->Media->LogicalPartition) {
       Partition = TRUE;
     }
-    if (!Ps5RoDenyDisk(Ps5M2BehindUsb(Handles[I]), Partition)) {
+    if (!Ps5RoDenyDisk(Partition) || Bio->WriteBlocks == Ps5RoDenyWriteBlocks) {
       continue;
     }
-    S = Ps5M2InstallDeny(Handles[I], Bio);
-    if (S == EFI_SUCCESS) {
-      mPs5RoDenied++;
-      Ps5RoLine("write-deny: whole disk %u refuses every write (BlockIo and BlockIo2)", (UINT32)I);
-    } else if (S != EFI_ALREADY_STARTED) {
-      mPs5RoDenyFailed++;
-      Ps5RoLine("write-deny: whole disk %u NOT protected: %r", (UINT32)I, S);
+    if (EFI_ERROR(gBS->HandleProtocol(Handles[I], &gEfiBlockIo2ProtocolGuid, (VOID **)&Bio2))) {
+      Bio2 = NULL;
     }
+    if (mPs5RoDenyCount < PS5_RO_DENY_MAX) {
+      mPs5RoDeny[mPs5RoDenyCount].Bio = Bio;
+      mPs5RoDeny[mPs5RoDenyCount].OrigWrite = Bio->WriteBlocks;
+      mPs5RoDeny[mPs5RoDenyCount].Bio2 = Bio2;
+      mPs5RoDeny[mPs5RoDenyCount].OrigWriteEx = (Bio2 != NULL) ? Bio2->WriteBlocksEx : NULL;
+      mPs5RoDenyCount++;
+    } else {
+      mPs5RoDenyNoSlot++;
+    }
+    Bio->WriteBlocks = Ps5RoDenyWriteBlocks;
+    if (Bio2 != NULL) {
+      Bio2->WriteBlocksEx = Ps5RoDenyWriteBlocksEx;
+    }
+    mPs5RoDenied++;
+    Ps5RoLine("write-deny: whole disk %u (usb=%u) refuses every write", (UINT32)I, (UINT32)Ps5M2BehindUsb(Handles[I]));
   }
   FreePool(Handles);
+}
+
+STATIC PS5_RO_DENY_ENTRY *Ps5RoDenyEntry(EFI_BLOCK_IO_PROTOCOL *Bio)
+{
+  UINTN I;
+  for (I = 0; I < mPs5RoDenyCount; I++) {
+    if (mPs5RoDeny[I].Bio == Bio) {
+      return &mPs5RoDeny[I];
+    }
+  }
+  return NULL;
+}
+
+/* Lift (TRUE) or restore (FALSE) the write-deny of one disk. Only the log disk is ever lifted, and only for the write. */
+STATIC VOID Ps5RoLift(PS5_RO_DENY_ENTRY *E, BOOLEAN Lift)
+{
+  E->Bio->WriteBlocks = Lift ? E->OrigWrite : Ps5RoDenyWriteBlocks;
+  if (E->Bio2 != NULL) {
+    E->Bio2->WriteBlocksEx = Lift ? E->OrigWriteEx : Ps5RoDenyWriteBlocksEx;
+  }
 }
 
 /* ---- NVM Express Pass Thru filter --------------------------------------------------------------------------------- */
@@ -175,7 +259,7 @@ STATIC EFI_STATUS EFIAPI Ps5RoPassThru(EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL *This,
   return mPs5RoPt[I].Orig(This, NamespaceId, Packet, Event);
 }
 
-/* Idempotent: a controller already filtered is skipped. Controllers behind USB are not filtered. */
+/* Idempotent: a controller already filtered is skipped. Every controller is filtered, USB or not. */
 STATIC VOID Ps5RoNvmeFilterInstall(VOID)
 {
   EFI_HANDLE *Handles = NULL;
@@ -189,7 +273,7 @@ STATIC VOID Ps5RoNvmeFilterInstall(VOID)
     if (EFI_ERROR(gBS->HandleProtocol(Handles[I], &mPs5RoNvmePassThruGuid, (VOID **)&Pt)) || Pt == NULL) {
       continue;
     }
-    if (Pt->PassThru == Ps5RoPassThru || Ps5M2BehindUsb(Handles[I])) {
+    if (Pt->PassThru == Ps5RoPassThru) {
       continue;
     }
     if (mPs5RoPtCount >= PS5_RO_PT_MAX) {
@@ -200,12 +284,15 @@ STATIC VOID Ps5RoNvmeFilterInstall(VOID)
     mPs5RoPt[mPs5RoPtCount].Orig = Pt->PassThru;
     mPs5RoPtCount++;
     Pt->PassThru = Ps5RoPassThru;
-    Ps5RoLine("nvme filter: controller %u on the internal bus, identify and reads only", (UINT32)I);
+    Ps5RoLine("nvme filter: controller %u (usb=%u), identify and reads only", (UINT32)I,
+              (UINT32)Ps5M2BehindUsb(Handles[I]));
   }
   FreePool(Handles);
 }
 
 /* ---- USB log -------------------------------------------------------------------------------------------------------- */
+
+STATIC UINTN mPs5RoMarkerVolumes = 0;   /* volumes with the marker found by the last attempt */
 
 /* Writes \PSWloader\logs\PS5RODIAG.LOG under Root, replacing an older copy. Only the report buffer is written. */
 STATIC EFI_STATUS Ps5RoWriteLogIn(EFI_FILE_PROTOCOL *Root)
@@ -248,21 +335,84 @@ STATIC EFI_STATUS Ps5RoWriteLogIn(EFI_FILE_PROTOCOL *Root)
   return S;
 }
 
-/* One attempt: the first volume behind USB that takes the file. */
+STATIC BOOLEAN Ps5RoHasMarker(EFI_FILE_PROTOCOL *Root)
+{
+  EFI_FILE_PROTOCOL *F = NULL;
+  if (EFI_ERROR(Root->Open(Root, &F, PS5_RO_MARKER, EFI_FILE_MODE_READ, 0)) || F == NULL) {
+    return FALSE;
+  }
+  F->Close(F);
+  return TRUE;
+}
+
+/* TRUE when the device path of Disk is the start of the device path of Volume (the volume lies on that disk). */
+STATIC BOOLEAN Ps5RoOnDisk(EFI_HANDLE Disk, EFI_HANDLE Volume)
+{
+  EFI_DEVICE_PATH_PROTOCOL *Dp = NULL;
+  EFI_DEVICE_PATH_PROTOCOL *Vp = NULL;
+  UINTN Dn;
+  UINTN Vn;
+  if (EFI_ERROR(gBS->HandleProtocol(Disk, &gEfiDevicePathProtocolGuid, (VOID **)&Dp)) || Dp == NULL ||
+      EFI_ERROR(gBS->HandleProtocol(Volume, &gEfiDevicePathProtocolGuid, (VOID **)&Vp)) || Vp == NULL) {
+    return FALSE;
+  }
+  Dn = GetDevicePathSize(Dp);
+  Vn = GetDevicePathSize(Vp);
+  if (Dn < END_DEVICE_PATH_LENGTH || Vn < Dn) {
+    return FALSE;
+  }
+  return (BOOLEAN)(CompareMem(Dp, Vp, Dn - END_DEVICE_PATH_LENGTH) == 0);
+}
+
+/* The whole disk a volume lies on: the whole-disk BlockIo whose device path starts the volume's (longest match). */
+STATIC EFI_BLOCK_IO_PROTOCOL *Ps5RoVolumeDisk(EFI_HANDLE Volume)
+{
+  EFI_HANDLE *Handles = NULL;
+  UINTN Count = 0;
+  UINTN I;
+  UINTN Best = 0;
+  EFI_BLOCK_IO_PROTOCOL *Found = NULL;
+  if (EFI_ERROR(gBS->LocateHandleBuffer(ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles))) {
+    return NULL;
+  }
+  for (I = 0; I < Count; I++) {
+    EFI_BLOCK_IO_PROTOCOL *Bio = NULL;
+    EFI_DEVICE_PATH_PROTOCOL *Dp = NULL;
+    if (EFI_ERROR(gBS->HandleProtocol(Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&Bio)) || Bio == NULL ||
+        Bio->Media == NULL || Bio->Media->LogicalPartition || !Ps5RoOnDisk(Handles[I], Volume)) {
+      continue;
+    }
+    if (!EFI_ERROR(gBS->HandleProtocol(Handles[I], &gEfiDevicePathProtocolGuid, (VOID **)&Dp)) && Dp != NULL &&
+        GetDevicePathSize(Dp) > Best) {
+      Best = GetDevicePathSize(Dp);
+      Found = Bio;
+    }
+  }
+  FreePool(Handles);
+  return Found;
+}
+
+/* One attempt: the first USB volume with the marker takes the log. Every disk is denied first, so a disk that appeared
+ * since the last pass is covered too; then only the log volume's disk is lifted, for the write, and denied again. */
 STATIC EFI_STATUS Ps5RoTryUsbLog(VOID)
 {
   EFI_HANDLE *Handles = NULL;
   UINTN Count = 0;
   UINTN I;
   EFI_STATUS Last = EFI_NOT_FOUND;
+  Ps5RoDenyWrites();
+  mPs5RoMarkerVolumes = 0;
   if (EFI_ERROR(gBS->LocateHandleBuffer(ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles))) {
     return EFI_NOT_FOUND;
   }
   for (I = 0; I < Count; I++) {
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Sfs = NULL;
     EFI_FILE_PROTOCOL *Root = NULL;
+    EFI_BLOCK_IO_PROTOCOL *Disk;
+    PS5_RO_DENY_ENTRY *E;
+    BOOLEAN Usb = Ps5M2BehindUsb(Handles[I]);
     EFI_STATUS S;
-    if (!Ps5M2BehindUsb(Handles[I])) {
+    if (!Usb) {
       continue;
     }
     if (EFI_ERROR(gBS->HandleProtocol(Handles[I], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Sfs)) || Sfs == NULL) {
@@ -271,8 +421,24 @@ STATIC EFI_STATUS Ps5RoTryUsbLog(VOID)
     if (EFI_ERROR(Sfs->OpenVolume(Sfs, &Root)) || Root == NULL) {
       continue;
     }
+    if (!Ps5RoLogTargetOk(Usb, Ps5RoHasMarker(Root))) {
+      Root->Close(Root);
+      continue;
+    }
+    mPs5RoMarkerVolumes++;
+    Disk = Ps5RoVolumeDisk(Handles[I]);
+    E = (Disk != NULL) ? Ps5RoDenyEntry(Disk) : NULL;
+    if (E == NULL) {
+      Root->Close(Root);
+      Ps5RoLine("log target: volume %u holds the marker, but its disk cannot be lifted; not written", (UINT32)I);
+      Last = EFI_ACCESS_DENIED;
+      continue;
+    }
+    Ps5RoLine("log target: volume %u (USB, holds \\PSW\\pswloader-upl.bin)", (UINT32)I);
+    Ps5RoLift(E, TRUE);
     S = Ps5RoWriteLogIn(Root);
     Root->Close(Root);
+    Ps5RoLift(E, FALSE);
     if (!EFI_ERROR(S)) {
       FreePool(Handles);
       return EFI_SUCCESS;
