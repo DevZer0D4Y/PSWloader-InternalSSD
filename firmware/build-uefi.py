@@ -613,6 +613,7 @@ def main():
     parser.add_argument('--lab-bm-boot', action='store_true', help='lab (r5.27): no MSI-X unmask in Ps5LaunchWindows - like a start from the Boot Manager')
     parser.add_argument('--lab-no-rtb-unmask', action='store_true', help='lab (r5.27): no MSI-X unmask at ReadyToBoot - the state before the Boot-once fix')
     parser.add_argument('--lab-rev', default=None, help='lab: firmware revision string, e.g. r5.27.90')
+    parser.add_argument('--readonly-diag', action='store_true', help='Stage 1 read-only diagnostic: USB log of storage and interfaces, write-deny on whole disks not behind USB, NV variable writes refused, NVMe commands limited to reads, power off; refuses the flags that write storage or NV variables, show a menu or restart (docs/stage1-readonly-audit.md)')
     parser.add_argument('--lab-screen-ts', action='store_true', help='lab (25.11., r5.27 early BDS hang): every PS5_TS boot marker is also printed on the screen')
     parser.add_argument('--lab-sandisk', action='store_true', help='lab: boot the internal SanDisk and switch its BCD default to its own Windows once')
     parser.add_argument('--lab-debug-info', action='store_true', help='lab: keep DEBUG_INFO in the log ring')
@@ -651,6 +652,18 @@ def main():
     parser.add_argument('--entry-short-marker-stage', choices=SHORT_MARKER_STAGES,
                         help='Terminal marker placement (default: entry); requires --entry-short-marker')
     args = parser.parse_args()
+    if args.readonly_diag:
+        # Stage 1: these flags write storage or NV variables, show a menu, restart, or add a DXE driver that does.
+        forbidden = ('native_setup', 'lvgl_ui', 'log_export', 'usb_mass_quiet', 'm2_overlay', 'hdmi_probe', 'hdmi_prepare',
+                     'hdmi_edid_request', 'native_dp_video', 'native_dp_source', 'native_atom_library', 'nvme_preinit',
+                     'warm_reentry', 'warm_hw_timer', 'exception_power_telemetry', 'entry_power_telemetry',
+                     'warm_reset_test', 'warm_ebs_mark', 'warm_probe', 'warm_off_test', 'warm_spin_test',
+                     'menu_idle_seconds', 'setup_seconds', 'boot_ts', 'diag_graphics')
+        bad = [n for n in forbidden if getattr(args, n, None) is not None and getattr(args, n, None) is not False]
+        if bad:
+            parser.error('--readonly-diag cannot be combined with: ' + ', '.join('--' + n.replace('_', '-') for n in bad))
+        if args.lab_rev is None:
+            parser.error('--readonly-diag needs --lab-rev (the loader takes an external UPL only if its PSWFWREV is not older than the built-in one)')
     if args.entry_short_marker_stage is not None and not args.entry_short_marker:
         parser.error('entry-short-marker-stage requires --entry-short-marker')
     args.entry_short_marker_stage = args.entry_short_marker_stage or 'entry'
@@ -724,7 +737,9 @@ STATIC VOID Ps5WarmBar (UINTN N, UINT32 Color) {
     prepare_boot_snapshots(root)
     prepare_usb_mass_boot(root)
     if args.native_setup: prepare_boot_menu_storage_only(root)   # r5.25.4
-    prepare_windows_boot(root, (HERE / 'Ps5BootWindows.c').read_text(),setup_menu=args.native_setup)
+    ro_define = '#define PS5_READONLY_DIAG 1\n' if args.readonly_diag else ''   # Stage 1: entry runs the read-only diagnostic
+    prepare_windows_boot(root, ro_define + (HERE / 'Ps5BootWindows.c').read_text(), setup_menu=args.native_setup,
+                         readonly=args.readonly_diag)
     if args.setup_seconds is not None:
         if args.setup_seconds < 1 or args.setup_seconds > 300: parser.error('--setup-seconds must be 1..300')   # r5: below 5 s allowed
         ss_boot=root/'UefiPayloadPkg/Library/PlatformBootManagerLib'/'Ps5BootWindows.c'
@@ -1229,7 +1244,7 @@ STATIC VOID Ps5ProbeOffNow (VOID) { *(volatile UINT64 *)(UINTN)0x111806040ULL = 
         raise RuntimeError('Generated display build inputs changed during the EDK2 build')
     binary = args.output / 'UniversalPayload.elf'
     shutil.copy2(root / 'Build/UefiPayloadPkgX64/UniversalPayload.elf', binary)
-    manifest = dict(usb_mass_quiet=args.usb_mass_quiet, boot_ts=args.boot_ts, lvgl_ui=args.lvgl_ui, diag_graphics=args.diag_graphics, native_dp_video_enabled=args.native_dp_video, native_dp_video_hashes={name:hashlib.sha256((HERE/name).read_bytes()).hexdigest() for name in ("ps5-native-dp-video.h","ps5-hdmi-video-protocol.h","dcn201-stream.h","dcn201-stream.c","dcn201-timing.h","dcn201-timing.c","dcn201-test-pattern.c","dcn201-aux.h","dcn201-aux.c","dcn201-pipe-replay.h","ps5-native-gop.h")} if args.native_dp_video else {}, native_dp_source_enabled=args.native_dp_source, native_dp_source_hashes={name:hashlib.sha256((HERE/name).read_bytes()).hexdigest() for name in ("ps5-native-dp-source.h","dcn201-link.h","dcn201-link.c","dcn201-test-pattern.h")} if args.native_dp_source else {}, native_atom_library_enabled=args.native_atom_library, native_atom_source_hashes={name:hashlib.sha256((HERE/"atom-host"/name).read_bytes()).hexdigest() for name in ("atom-host.c","atom-context.h","atom-bits.h","atom-native.h","uefi-compat.h","uefi-main.h")} if args.native_atom_library else {}, exception_power_telemetry=args.exception_power_telemetry, experimental_no_image_protection=args.experimental_no_image_protection, edk2_revision=revision, command=command, hdmi_probe_enabled=args.hdmi_probe, hdmi_prepare_enabled=args.hdmi_prepare, log_export_enabled=args.log_export, entry_power_telemetry=args.entry_power_telemetry, entry_power_stage=args.entry_power_stage if args.entry_power_telemetry else None, legacy_pic_ports_disabled=True, preserve_mmio_pat3=True,
+    manifest = dict(readonly_diag=args.readonly_diag, usb_mass_quiet=args.usb_mass_quiet, boot_ts=args.boot_ts, lvgl_ui=args.lvgl_ui, diag_graphics=args.diag_graphics, native_dp_video_enabled=args.native_dp_video, native_dp_video_hashes={name:hashlib.sha256((HERE/name).read_bytes()).hexdigest() for name in ("ps5-native-dp-video.h","ps5-hdmi-video-protocol.h","dcn201-stream.h","dcn201-stream.c","dcn201-timing.h","dcn201-timing.c","dcn201-test-pattern.c","dcn201-aux.h","dcn201-aux.c","dcn201-pipe-replay.h","ps5-native-gop.h")} if args.native_dp_video else {}, native_dp_source_enabled=args.native_dp_source, native_dp_source_hashes={name:hashlib.sha256((HERE/name).read_bytes()).hexdigest() for name in ("ps5-native-dp-source.h","dcn201-link.h","dcn201-link.c","dcn201-test-pattern.h")} if args.native_dp_source else {}, native_atom_library_enabled=args.native_atom_library, native_atom_source_hashes={name:hashlib.sha256((HERE/"atom-host"/name).read_bytes()).hexdigest() for name in ("atom-host.c","atom-context.h","atom-bits.h","atom-native.h","uefi-compat.h","uefi-main.h")} if args.native_atom_library else {}, exception_power_telemetry=args.exception_power_telemetry, experimental_no_image_protection=args.experimental_no_image_protection, edk2_revision=revision, command=command, hdmi_probe_enabled=args.hdmi_probe, hdmi_prepare_enabled=args.hdmi_prepare, log_export_enabled=args.log_export, entry_power_telemetry=args.entry_power_telemetry, entry_power_stage=args.entry_power_stage if args.entry_power_telemetry else None, legacy_pic_ports_disabled=True, preserve_mmio_pat3=True,
                     sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                     bytes=binary.stat().st_size, ps5_hardware_boot_verified=False,
                     windows_boot_verified=False,

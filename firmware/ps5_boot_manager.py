@@ -4,7 +4,7 @@ import subprocess
 DIRECTORY='UefiPayloadPkg/Library/PlatformBootManagerLib'
 
 
-def prepare_windows_boot(root,implementation,setup_menu=False):
+def prepare_windows_boot(root,implementation,setup_menu=False,readonly=False):
     source,inf=[subprocess.check_output(['git','show','HEAD:'+DIRECTORY+'/'+name],
                 cwd=root,text=True) for name in ('PlatformBootManager.c','PlatformBootManagerLib.inf')]
     declaration='#include "PlatformBootManager.h"'
@@ -14,7 +14,7 @@ def prepare_windows_boot(root,implementation,setup_menu=False):
     if any(text.count(item)!=1 for text,item in ((source,declaration),(source,anchor),
             (inf,inf_anchor),(inf,protocol_anchor))):
         raise RuntimeError('Unexpected pinned Windows boot manager anchors')
-    source=source.replace(declaration,declaration+'\nEFI_STATUS Ps5BootPinnedWindows (VOID);\nVOID Ps5ExtApicOpenIer (VOID);\nVOID Ps5WarmProbePoint (UINTN N);\nVOID Ps5WarmPciDump (VOID);\nVOID Ps5SnapshotBootOptions (VOID);')
+    source=source.replace(declaration,declaration+'\nEFI_STATUS Ps5BootPinnedWindows (VOID);\nVOID Ps5ExtApicOpenIer (VOID);\nVOID Ps5WarmProbePoint (UINTN N);\nVOID Ps5WarmPciDump (VOID);\nVOID Ps5SnapshotBootOptions (VOID);'+('\nVOID Ps5RoInstallVariableGuard (VOID);' if readonly else ''))
     # diagnostic --warm-probe 46-49 (no-op in other builds): before/after PlatformConsoleInit, AfterConsole start, after ConnectAll
     for a,b in (('  PlatformConsoleInit ();\n}','  Ps5WarmProbePoint (46);\n  PlatformConsoleInit ();\n  Ps5WarmProbePoint (47);\n}'),
                 ('  Status = gBS->LocateProtocol (&gEdkiiPlatformLogoProtocolGuid','  Ps5WarmProbePoint (48);\n  Status = gBS->LocateProtocol (&gEdkiiPlatformLogoProtocolGuid')):
@@ -24,12 +24,13 @@ def prepare_windows_boot(root,implementation,setup_menu=False):
     before_anchor='  EFI_BOOT_MANAGER_LOAD_OPTION  BootOption;\n\n  //\n  // Register ENTER as CONTINUE key'
     if source.count(before_anchor)!=1:
         raise RuntimeError('Unexpected BeforeConsole anchor')
-    source=source.replace(before_anchor,'  EFI_BOOT_MANAGER_LOAD_OPTION  BootOption;\n\n  Ps5ExtApicOpenIer ();\n\n  //\n  // Register ENTER as CONTINUE key')
+    source=source.replace(before_anchor,'  EFI_BOOT_MANAGER_LOAD_OPTION  BootOption;\n\n'+('  Ps5RoInstallVariableGuard ();   /* read-only build: the first statement, before any boot option or console variable */\n' if readonly else '')+'  Ps5ExtApicOpenIer ();\n\n  //\n  // Register ENTER as CONTINUE key')
     source=source.replace(anchor,'  Ps5SnapshotBootOptions ();\n  Ps5WarmPciDump ();\n  EfiBootManagerConnectAll ();\n  Ps5WarmProbePoint (49);\n'+('  EfiBootManagerRefreshAllBootOption ();\n' if setup_menu else '')+
         '  Status = Ps5BootPinnedWindows ();\n'
         '  DEBUG ((DEBUG_INFO, "PS5 Windows boot path returned: %r\\n", Status));\n'
         '  EfiBootManagerRefreshAllBootOption ();')
     inf=inf.replace('[Guids]\n','[Guids]\n  gEfiEventExitBootServicesGuid ## CONSUMES\n  gEfiFileInfoGuid ## CONSUMES\n  gEfiGlobalVariableGuid ## CONSUMES\n')
+    if readonly: inf=inf.replace('[Protocols]\n','[Protocols]\n  gEfiPciIoProtocolGuid ## CONSUMES\n')   # Stage 1: ps5-readonly-run.h reads PCI configuration space
     inf=inf.replace(inf_anchor,inf_anchor+'  Ps5BootWindows.c\n').replace(protocol_anchor,
         protocol_anchor+'  gEfiSimpleFileSystemProtocolGuid ## CONSUMES\n'
         '  gEfiPartitionInfoProtocolGuid ## CONSUMES\n'
@@ -71,6 +72,8 @@ def prepare_windows_boot(root,implementation,setup_menu=False):
     (directory/'Ps5Diag.h').write_text((Path(__file__).parent/'Ps5PlatformPkg/Include/Ps5Diag.h').read_text())   # r5.20
     (directory/'ps5-hdmi-video-protocol.h').write_text((Path(__file__).parent/'ps5-hdmi-video-protocol.h').read_text())   # r5.14
     (directory/'ps5-m2-overlay.h').write_text((Path(__file__).parent/'ps5-m2-overlay.h').read_text())
+    for name in ('ps5-readonly-policy.h','ps5-readonly-diag.h','ps5-readonly-run.h'):   # Stage 1 read-only build (--readonly-diag)
+        (directory/name).write_text((Path(__file__).parent/name).read_text())
     (directory/'ps5-nvme-msix-preinit.h').write_text((Path(__file__).parent/'ps5-nvme-msix-preinit.h').read_text())
 
 

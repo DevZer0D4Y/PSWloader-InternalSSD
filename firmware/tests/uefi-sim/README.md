@@ -58,3 +58,13 @@ last column. It regenerates the original images with `make_images.py`, so the co
 - The guard still lets writes reach the nested GPT area (LBA 65536 to 65599 and the backup table). This run does not
   probe those sectors; see `docs/stage1-readonly-audit.md`.
 - A pass means the probes behave as expected on this stack. It does not show that the PS5 install path works.
+
+## Read-only glue (run-ro-sim.sh)
+
+`run-ro-sim.sh` runs the same five synthetic variants with `PS5SimPkg/RoTest/RoTest.efi`, which calls the glue of the
+Stage 1 read-only build (`firmware/ps5-readonly-diag.h`): the variable guard, the write-deny hooks on the whole disks not
+behind USB, the NVMe pass-through filter, and the log written to `\PSWloader\logs\PS5RODIAG.LOG` on the USB image.
+`check-ro-sim.py` expects every probe to be refused or passed as the policy says, every passed NVMe command to be a read,
+and no sector of the internal image to change. Same limits as above: SIMULATED, EDK2 2024.02, QEMU NVMe for the internal disk.
+
+    EDK2=/path/to/edk2 firmware/tests/uefi-sim/run-ro-sim.sh [OUTDIR]

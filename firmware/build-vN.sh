@@ -66,16 +66,25 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 # ---- arguments ----
 VERSION=""
 DRY_RUN=0
+READONLY=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
+    --readonly-diag) READONLY=1 ;;
     -h|--help) grep -E '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --*) die "unknown flag: $arg" ;;
     *) [ -z "$VERSION" ] && VERSION="$arg" || die "too many positional arguments (VERSION already '$VERSION')" ;;
   esac
 done
-[ -n "$VERSION" ] || die "VERSION missing. Usage: build-vN.sh <VERSION> [--dry-run]"
+[ -n "$VERSION" ] || die "VERSION missing. Usage: build-vN.sh <VERSION> [--dry-run] [--readonly-diag]"
 [[ "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]] || die "VERSION '$VERSION' contains invalid characters (only A-Za-z0-9._-)"
+if [ "$READONLY" = 1 ]; then
+  # Stage 1 read-only diagnostic (docs/stage1-readonly-audit.md): its own flag set, not the pinned release flags.
+  # --lab-rev r6.2.4 is the release marker: the loader takes a UPL from the stick only when its PSWFWREV is not older
+  # than the built-in one (pswloader/pswloader-v1.3-from-upstream-14276a7.patch, psw_fw_rev).
+  [ -z "${EXTRA_FLAGS:-}" ] || die "EXTRA_FLAGS cannot be combined with --readonly-diag"
+  FLAGS=(--readonly-diag --lab-rev r6.2.4)
+fi
 
 OUT="$WORK/uefi-dir-$VERSION"
 BUILD="$HERE/build-uefi.py"

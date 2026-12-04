@@ -4,6 +4,12 @@
 #ifndef PS5_WARM_LOGCELL
 #define PS5_WARM_LOGCELL 0x111806380ULL   /* r5.25.11: "WARMLOG1" while a warm re-entry runs (host tests point it at a variable) */
 #endif
+#ifdef PS5_READONLY_DIAG
+/* The read-only build (--readonly-diag) compiles out the paths that call some release helpers; they stay in the file. */
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#endif
 #include <Uefi.h>
 #include <Guid/EventGroup.h>
 #include <Protocol/PartitionInfo.h>
@@ -687,7 +693,7 @@ STATIC VOID Ps5StartDisplay (VOID)
  * view of the NVMe; with PS5_NVME_PREINIT_APPLY also enable MSI-X in the real config at ExitBootServices. */
 #include "ps5-nvme-msix-preinit.h"
 #endif
-#ifdef PS5_M2_OVERLAY_N4
+#if defined(PS5_M2_OVERLAY_N4) || defined(PS5_READONLY_DIAG)   /* the read-only build uses the same header for its deny hooks */
 /* v1.0: internal PS5 M.2 with a nested GPT (PMBR@65536, header@65537, absolute LBAs, GameOS
  * areas [0,65536) and the last 34224 sectors untouched). The overlay hooks the namespace BlockIo/BlockIo2 so
  * PartitionDxe sees a standard GPT with the same absolute partitions; writes into the GameOS areas fail with
@@ -2153,8 +2159,17 @@ STATIC VOID EFIAPI Ps5PreBootCycle(EFI_DEVICE_PATH_PROTOCOL *FilePath)
 STATIC PS5_PRE_BOOT_PROTOCOL mPs5PreBoot={1,Ps5PreBootCycle};
 #endif
 
+#ifdef PS5_READONLY_DIAG
+/* Stage 1 read-only diagnostic (build.sh --readonly-diag): see docs/stage1-readonly-audit.md */
+#include "ps5-readonly-diag.h"
+#include "ps5-readonly-run.h"
+#endif
+
 EFI_STATUS Ps5BootPinnedWindows (VOID)
 {
+#ifdef PS5_READONLY_DIAG
+  Ps5RoRun();   /* USB log of the storage and interfaces, then power off: nothing below runs in this build */
+#endif
   { STATIC BOOLEAN Registered=FALSE;   /* r5.21: readable boot option names */
     if(!Registered){EFI_STATUS Rs=EfiBootManagerRegisterBootDescriptionHandler(Ps5BootDescription);Registered=TRUE;
       DEBUG((DEBUG_ERROR,"PS5 boot names: description handler %r\n",Rs));

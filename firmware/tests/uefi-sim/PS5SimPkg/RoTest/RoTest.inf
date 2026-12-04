@@ -1,0 +1,40 @@
+## @file
+#  UEFI application that runs firmware/ps5-readonly-diag.h under OVMF (simulated; not a PS5 build).
+#
+#  SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = RoTest
+  FILE_GUID                      = 6F0E2C1B-7A4D-4B3E-9C58-1D2E3F4A5B6C
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = UefiMain
+
+[Sources]
+  RoTest.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  PS5SimPkg/PS5SimPkg.dec
+
+[LibraryClasses]
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  DevicePathLib
+  MemoryAllocationLib
+  UefiLib
+  DebugLib
+  BaseMemoryLib
+  PrintLib
+
+[Protocols]
+  gEfiBlockIoProtocolGuid                       ## CONSUMES
+  gEfiBlockIo2ProtocolGuid                      ## CONSUMES
+  gEfiDevicePathProtocolGuid                    ## CONSUMES
+  gEfiSimpleFileSystemProtocolGuid              ## CONSUMES
+
+[Guids]
+  gEfiFileInfoGuid                              ## CONSUMES
